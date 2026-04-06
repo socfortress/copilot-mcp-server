@@ -1,2 +1,90 @@
 # copilot-mcp-server
-Repo to hold SOCFortress CoPilot MCP Tools used by SOC AI Agent
+
+A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that wraps the
+[SOCFortress CoPilot](https://github.com/socfortress/CoPilot) API and exposes its endpoints
+as MCP tools for use by SOC AI agents.
+
+## Features
+
+- OAuth2 password-grant authentication against the CoPilot backend with JWT token caching and
+  automatic refresh on `401`s.
+- Async HTTP client built on `httpx` (HTTP/2 enabled).
+- Pluggable tool registration via [`fastmcp`](https://pypi.org/project/fastmcp/).
+- Configuration via environment variables, `.env` file, or CLI flags.
+
+### Available tools
+
+| Tool | Endpoint | Description |
+|------|----------|-------------|
+| `GetCustomersTool` | `GET /api/customers` | Fetches the list of customers from CoPilot. |
+
+More tools (agents, healthcheck, threat intel, incidents, etc.) will be added incrementally.
+
+## Installation
+
+```bash
+pip install copilot-mcp-server
+```
+
+Or from source:
+
+```bash
+git clone https://github.com/socfortress/copilot-mcp-server.git
+cd copilot-mcp-server
+pip install -e .
+```
+
+## Configuration
+
+Copy `.env.example` to `.env` and fill in your CoPilot connection details:
+
+```bash
+cp .env.example .env
+```
+
+Required environment variables:
+
+| Variable | Description |
+|----------|-------------|
+| `COPILOT_URL` | Base URL of the CoPilot backend (e.g. `http://127.0.0.1:5000`) |
+| `COPILOT_USERNAME` | Service account username |
+| `COPILOT_PASSWORD` | Service account password |
+
+Optional:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `COPILOT_SSL_VERIFY` | `true` | Verify TLS certificates |
+| `COPILOT_TIMEOUT` | `30` | Request timeout in seconds |
+| `MCP_SERVER_HOST` | `127.0.0.1` | MCP server bind host |
+| `MCP_SERVER_PORT` | `8000` | MCP server bind port |
+| `LOG_LEVEL` | `INFO` | Logging level |
+| `COPILOT_DISABLED_TOOLS` | _(empty)_ | Comma-separated list of tool names to disable |
+
+> **2FA is not supported.** If the configured account has 2FA enabled, the server will raise
+> a clear error on first authentication. Use a service account without 2FA.
+
+## Running
+
+```bash
+copilot-mcp-server --host 0.0.0.0 --port 8000
+```
+
+Or via Python:
+
+```bash
+python -m copilot_mcp_server
+```
+
+CLI flags override environment variables; environment variables override defaults.
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
+## License
+
+Apache 2.0 — see [LICENSE](LICENSE).

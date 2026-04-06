@@ -343,6 +343,31 @@ paket-files/
 **/__pycache__/
 *.pyc
 
+# Python build / packaging
+build/
+dist/
+*.egg-info/
+*.egg
+.eggs/
+pip-wheel-metadata/
+.python-version
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Test / coverage
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local env files
+.env
+.env.local
+
 # Cake - Uncomment if you are using it
 #tools/**
 #!tools/packages.config
