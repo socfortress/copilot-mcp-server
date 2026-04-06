@@ -67,9 +67,7 @@ class ServerConfig:
             t.strip() for t in os.getenv("COPILOT_DISABLED_TOOLS", "").split(",") if t.strip()
         ]
         disabled_categories = [
-            c.strip()
-            for c in os.getenv("COPILOT_DISABLED_CATEGORIES", "").split(",")
-            if c.strip()
+            c.strip() for c in os.getenv("COPILOT_DISABLED_CATEGORIES", "").split(",") if c.strip()
         ]
         return cls(
             host=os.getenv("MCP_SERVER_HOST", "127.0.0.1"),

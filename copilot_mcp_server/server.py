@@ -41,10 +41,7 @@ class CoPilotMCPServer:
     def _safe_truncate(text: str, max_length: int = 32000) -> str:
         if len(text) <= max_length:
             return text
-        return (
-            text[:max_length]
-            + f"\n\n[... truncated {len(text) - max_length} characters ...]"
-        )
+        return text[:max_length] + f"\n\n[... truncated {len(text) - max_length} characters ...]"
 
     def _is_enabled(self, name: str) -> bool:
         return name not in self.config.server.disabled_tools
