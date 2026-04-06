@@ -20,8 +20,6 @@ def create_parser() -> argparse.ArgumentParser:
         prog="copilot-mcp-server",
         description="SOCFortress CoPilot MCP Server",
     )
-    parser.add_argument("--host", default=None, help="Host to bind the MCP server to")
-    parser.add_argument("--port", type=int, default=None, help="Port to bind the MCP server to")
     parser.add_argument(
         "--log-level",
         default=None,
@@ -58,10 +56,6 @@ def main() -> None:
             "yes",
             "on",
         }
-    if args.host:
-        config.server.host = args.host
-    if args.port:
-        config.server.port = args.port
     if args.log_level:
         config.server.log_level = args.log_level
 
@@ -69,7 +63,7 @@ def main() -> None:
     config.setup_logging()
 
     server = CoPilotMCPServer(config)
-    server.start(host=config.server.host, port=config.server.port)
+    server.start()
 
 
 if __name__ == "__main__":

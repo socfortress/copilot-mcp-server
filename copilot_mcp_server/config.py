@@ -54,8 +54,6 @@ class CoPilotConfig:
 class ServerConfig:
     """MCP server runtime settings."""
 
-    host: str = "127.0.0.1"
-    port: int = 8000
     log_level: str = "INFO"
     disabled_tools: List[str] = field(default_factory=list)
     disabled_categories: List[str] = field(default_factory=list)
@@ -70,8 +68,6 @@ class ServerConfig:
             c.strip() for c in os.getenv("COPILOT_DISABLED_CATEGORIES", "").split(",") if c.strip()
         ]
         return cls(
-            host=os.getenv("MCP_SERVER_HOST", "127.0.0.1"),
-            port=int(os.getenv("MCP_SERVER_PORT", "8000")),
             log_level=os.getenv("LOG_LEVEL", "INFO"),
             disabled_tools=disabled_tools,
             disabled_categories=disabled_categories,

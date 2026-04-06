@@ -156,10 +156,11 @@ jobs:
         echo '```' >> package_info.md
         echo "" >> package_info.md
         echo "### 🔧 Usage" >> package_info.md
+        echo "" >> package_info.md
+        echo "Launched on demand by an MCP host over stdio:" >> package_info.md
         echo '```bash' >> package_info.md
-        echo "# Run the server" >> package_info.md
         echo "copilot-mcp-server --help" >> package_info.md
-        echo "python -m copilot_mcp_server --port 8000" >> package_info.md
+        echo "python -m copilot_mcp_server" >> package_info.md
         echo '```' >> package_info.md
         echo "" >> package_info.md
         echo "### 📋 Built Files" >> package_info.md

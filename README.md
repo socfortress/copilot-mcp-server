@@ -10,6 +10,8 @@ as MCP tools for use by SOC AI agents.
   automatic refresh on `401`s.
 - Async HTTP client built on `httpx` (HTTP/2 enabled).
 - Pluggable tool registration via [`fastmcp`](https://pypi.org/project/fastmcp/).
+- **stdio transport** — designed to be launched on demand by an MCP host (Claude Desktop,
+  LangChain, custom containers).
 - Configuration via environment variables, `.env` file, or CLI flags.
 
 ### Available tools
@@ -56,9 +58,7 @@ Optional:
 |----------|---------|-------------|
 | `COPILOT_SSL_VERIFY` | `true` | Verify TLS certificates |
 | `COPILOT_TIMEOUT` | `30` | Request timeout in seconds |
-| `MCP_SERVER_HOST` | `127.0.0.1` | MCP server bind host |
-| `MCP_SERVER_PORT` | `8000` | MCP server bind port |
-| `LOG_LEVEL` | `INFO` | Logging level |
+| `LOG_LEVEL` | `INFO` | Logging level (logs go to stderr; stdout is reserved for MCP JSON-RPC) |
 | `COPILOT_DISABLED_TOOLS` | _(empty)_ | Comma-separated list of tool names to disable |
 
 > **2FA is not supported.** If the configured account has 2FA enabled, the server will raise
@@ -66,17 +66,41 @@ Optional:
 
 ## Running
 
-```bash
-copilot-mcp-server --host 0.0.0.0 --port 8000
-```
+This server uses **stdio transport** — it does not bind a network port. Instead, an MCP host
+(Claude Desktop, LangChain, a container orchestrator, etc.) launches it as a subprocess and
+communicates over its stdin/stdout.
 
-Or via Python:
+You can still run it manually for smoke-testing:
 
 ```bash
+copilot-mcp-server          # reads JSON-RPC from stdin, writes responses to stdout
 python -m copilot_mcp_server
 ```
 
-CLI flags override environment variables; environment variables override defaults.
+Logs are emitted on **stderr** so they don't corrupt the JSON-RPC stream on stdout.
+
+### Example: Claude Desktop config
+
+```json
+{
+  "mcpServers": {
+    "copilot": {
+      "command": "copilot-mcp-server",
+      "env": {
+        "COPILOT_URL": "http://127.0.0.1:5000",
+        "COPILOT_USERNAME": "your-username",
+        "COPILOT_PASSWORD": "your-password"
+      }
+    }
+  }
+}
+```
+
+### Example: LangChain integration
+
+See [`copilot_integration.py`](copilot_integration.py) for a working example that uses
+`langchain-mcp-adapters` to spawn this server over stdio and wrap its tools in a LangChain
+agent.
 
 ## Development
 

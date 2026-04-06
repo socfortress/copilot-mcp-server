@@ -6,7 +6,6 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
-import uvicorn
 from fastmcp import FastMCP
 from pydantic import BaseModel
 
@@ -77,17 +76,15 @@ class CoPilotMCPServer:
     # ------------------------------------------------------------------ #
     # Runtime
     # ------------------------------------------------------------------ #
-    def start(self, host: Optional[str] = None, port: Optional[int] = None) -> None:
-        """Start the MCP server using SSE transport over uvicorn."""
-        host = host or self.config.server.host
-        port = port or self.config.server.port
-        logger.info("Starting CoPilot MCP Server on %s:%s", host, port)
-        uvicorn.run(
-            self.app.sse_app,
-            host=host,
-            port=port,
-            log_level=self.config.server.log_level.lower(),
-        )
+    def start(self) -> None:
+        """Start the MCP server using stdio transport.
+
+        The server reads JSON-RPC messages from stdin and writes responses to stdout,
+        which is the standard transport for containerized / on-demand MCP servers
+        launched by an MCP host (Claude Desktop, LangChain MCP adapters, etc.).
+        """
+        logger.info("Starting CoPilot MCP Server (stdio transport)")
+        self.app.run()
 
 
 def create_server(config: Optional[Config] = None) -> CoPilotMCPServer:
