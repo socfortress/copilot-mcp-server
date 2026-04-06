@@ -24,16 +24,33 @@ More tools (agents, healthcheck, threat intel, incidents, etc.) will be added in
 
 ## Installation
 
+The fastest way to install is straight from GitHub into a fresh virtualenv:
+
 ```bash
-pip install copilot-mcp-server
+python -m venv .venv && source .venv/bin/activate
+pip install git+https://github.com/socfortress/copilot-mcp-server.git
 ```
 
-Or from source:
+This pulls the latest `main` and exposes the `copilot-mcp-server` command on your `PATH`.
+
+To pin to a specific tag or commit:
+
+```bash
+pip install git+https://github.com/socfortress/copilot-mcp-server.git@v0.1.0
+```
+
+Or install a pre-built wheel from a [GitHub Release](https://github.com/socfortress/copilot-mcp-server/releases):
+
+```bash
+pip install https://github.com/socfortress/copilot-mcp-server/releases/download/latest/copilot_mcp_server-0.1.0-py3-none-any.whl
+```
+
+Or from a local checkout (for development):
 
 ```bash
 git clone https://github.com/socfortress/copilot-mcp-server.git
 cd copilot-mcp-server
-pip install -e .
+pip install -e ".[dev]"
 ```
 
 ## Configuration
