@@ -16,9 +16,43 @@ as MCP tools for use by SOC AI agents.
 
 ### Available tools
 
+**Customers**
+
 | Tool | Endpoint | Description |
 |------|----------|-------------|
 | `GetCustomersTool` | `GET /api/customers` | Fetches the list of customers from CoPilot. |
+
+**AI Analyst — Jobs**
+
+| Tool | Endpoint | Description |
+|------|----------|-------------|
+| `CreateAiAnalystJobTool` | `POST /api/ai_analyst/jobs` | Register a new AI analyst investigation job. |
+| `UpdateAiAnalystJobTool` | `PATCH /api/ai_analyst/jobs/{job_id}` | Update a job's status / error message. |
+| `GetAiAnalystJobTool` | `GET /api/ai_analyst/jobs/{job_id}` | Get a specific job by ID. |
+| `ListAiAnalystJobsByAlertTool` | `GET /api/ai_analyst/jobs/alert/{alert_id}` | List all jobs for an alert. |
+| `ListAiAnalystJobsByCustomerTool` | `GET /api/ai_analyst/jobs/customer/{code}` | List all jobs for a customer. |
+
+**AI Analyst — Reports**
+
+| Tool | Endpoint | Description |
+|------|----------|-------------|
+| `SubmitAiAnalystReportTool` | `POST /api/ai_analyst/reports` | Submit a markdown investigation report with severity and recommended actions. |
+| `ListAiAnalystReportsByAlertTool` | `GET /api/ai_analyst/reports/alert/{alert_id}` | List all reports for an alert. |
+
+**AI Analyst — IOCs**
+
+| Tool | Endpoint | Description |
+|------|----------|-------------|
+| `SubmitAiAnalystIocsTool` | `POST /api/ai_analyst/iocs` | Submit extracted IOCs with VT verdicts for a report. |
+| `ListAiAnalystIocsByReportTool` | `GET /api/ai_analyst/iocs/report/{report_id}` | List IOCs for a specific report. |
+| `ListAiAnalystIocsByAlertTool` | `GET /api/ai_analyst/iocs/alert/{alert_id}` | List all IOCs for an alert. |
+| `ListAiAnalystIocsByCustomerTool` | `GET /api/ai_analyst/iocs/customer/{code}` | List IOCs for a customer (optionally filtered by VT verdict). |
+
+**AI Analyst — Combined**
+
+| Tool | Endpoint | Description |
+|------|----------|-------------|
+| `GetAlertAiAnalysisTool` | `GET /api/ai_analyst/alert/{alert_id}` | One-shot: job + report + IOCs for an alert. |
 
 More tools (agents, healthcheck, threat intel, incidents, etc.) will be added incrementally.
 

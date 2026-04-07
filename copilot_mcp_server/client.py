@@ -176,8 +176,80 @@ class CoPilotClient:
             return response.text
 
     # ------------------------------------------------------------------ #
-    # API methods
+    # API methods — Customers
     # ------------------------------------------------------------------ #
     async def get_customers(self) -> Any:
         """Fetch all customers from CoPilot (`GET /api/customers`)."""
         return await self.request("GET", "/api/customers")
+
+    # ------------------------------------------------------------------ #
+    # API methods — AI Analyst: Jobs
+    # ------------------------------------------------------------------ #
+    async def create_ai_analyst_job(self, body: Dict[str, Any]) -> Any:
+        """Register a new AI analyst investigation job (`POST /api/ai_analyst/jobs`)."""
+        return await self.request("POST", "/api/ai_analyst/jobs", json=body)
+
+    async def update_ai_analyst_job(self, job_id: str, body: Dict[str, Any]) -> Any:
+        """Update an AI analyst job status (`PATCH /api/ai_analyst/jobs/{job_id}`)."""
+        return await self.request("PATCH", f"/api/ai_analyst/jobs/{job_id}", json=body)
+
+    async def get_ai_analyst_job(self, job_id: str) -> Any:
+        """Get a specific AI analyst job (`GET /api/ai_analyst/jobs/{job_id}`)."""
+        return await self.request("GET", f"/api/ai_analyst/jobs/{job_id}")
+
+    async def list_ai_analyst_jobs_by_alert(self, alert_id: int) -> Any:
+        """List all AI analyst jobs for an alert (`GET /api/ai_analyst/jobs/alert/{alert_id}`)."""
+        return await self.request("GET", f"/api/ai_analyst/jobs/alert/{alert_id}")
+
+    async def list_ai_analyst_jobs_by_customer(self, customer_code: str) -> Any:
+        """List all AI analyst jobs for a customer (`GET /api/ai_analyst/jobs/customer/{code}`)."""
+        return await self.request("GET", f"/api/ai_analyst/jobs/customer/{customer_code}")
+
+    # ------------------------------------------------------------------ #
+    # API methods — AI Analyst: Reports
+    # ------------------------------------------------------------------ #
+    async def submit_ai_analyst_report(self, body: Dict[str, Any]) -> Any:
+        """Submit an AI analyst investigation report (`POST /api/ai_analyst/reports`)."""
+        return await self.request("POST", "/api/ai_analyst/reports", json=body)
+
+    async def list_ai_analyst_reports_by_alert(self, alert_id: int) -> Any:
+        """List all AI analyst reports for an alert (`GET /api/ai_analyst/reports/alert/{id}`)."""
+        return await self.request("GET", f"/api/ai_analyst/reports/alert/{alert_id}")
+
+    # ------------------------------------------------------------------ #
+    # API methods — AI Analyst: IOCs
+    # ------------------------------------------------------------------ #
+    async def submit_ai_analyst_iocs(self, body: Dict[str, Any]) -> Any:
+        """Submit extracted IOCs for a report (`POST /api/ai_analyst/iocs`)."""
+        return await self.request("POST", "/api/ai_analyst/iocs", json=body)
+
+    async def list_ai_analyst_iocs_by_report(self, report_id: int) -> Any:
+        """List IOCs for a specific report (`GET /api/ai_analyst/iocs/report/{report_id}`)."""
+        return await self.request("GET", f"/api/ai_analyst/iocs/report/{report_id}")
+
+    async def list_ai_analyst_iocs_by_alert(self, alert_id: int) -> Any:
+        """List all IOCs for an alert (`GET /api/ai_analyst/iocs/alert/{alert_id}`)."""
+        return await self.request("GET", f"/api/ai_analyst/iocs/alert/{alert_id}")
+
+    async def list_ai_analyst_iocs_by_customer(
+        self,
+        customer_code: str,
+        vt_verdict: Optional[str] = None,
+    ) -> Any:
+        """List IOCs for a customer, optionally filtered by VT verdict.
+
+        `GET /api/ai_analyst/iocs/customer/{customer_code}?vt_verdict=...`
+        """
+        params: Optional[Dict[str, Any]] = {"vt_verdict": vt_verdict} if vt_verdict else None
+        return await self.request(
+            "GET",
+            f"/api/ai_analyst/iocs/customer/{customer_code}",
+            params=params,
+        )
+
+    # ------------------------------------------------------------------ #
+    # API methods — AI Analyst: Combined
+    # ------------------------------------------------------------------ #
+    async def get_ai_analyst_alert_analysis(self, alert_id: int) -> Any:
+        """Get the full AI analysis for an alert (`GET /api/ai_analyst/alert/{alert_id}`)."""
+        return await self.request("GET", f"/api/ai_analyst/alert/{alert_id}")
