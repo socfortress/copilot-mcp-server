@@ -253,3 +253,17 @@ class CoPilotClient:
     async def get_ai_analyst_alert_analysis(self, alert_id: int) -> Any:
         """Get the full AI analysis for an alert (`GET /api/ai_analyst/alert/{alert_id}`)."""
         return await self.request("GET", f"/api/ai_analyst/alert/{alert_id}")
+
+    # ------------------------------------------------------------------ #
+    # API methods — Notifications dispatch
+    # ------------------------------------------------------------------ #
+    async def dispatch_notifications(self, body: Dict[str, Any]) -> Any:
+        """Fire post-investigation notifications for an alert.
+
+        Wraps `POST /api/notifications/dispatch` — CoPilot looks up the
+        customer's notification routes, filters by trigger and severity,
+        dispatches each match (SMTP / Shuffle / etc.), and returns a
+        per-route outcome list. Idempotent on (customer_code, alert_id,
+        route_id, trigger).
+        """
+        return await self.request("POST", "/api/notifications/dispatch", json=body)
