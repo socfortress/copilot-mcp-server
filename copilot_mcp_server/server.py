@@ -132,6 +132,49 @@ class GetAlertAnalysisArgs(BaseModel):
 
 
 # --------------------------------------------------------------------------- #
+# Tool argument models — Notifications dispatch
+# --------------------------------------------------------------------------- #
+NotificationTrigger = Literal["investigation_complete", "severity_critical_or_high"]
+
+
+class DispatchNotificationsArgs(BaseModel):
+    """Arguments for `DispatchNotificationsTool` — what Talon sends to
+    CoPilot's notification engine after writing back an investigation
+    report. Mirrors `app/notifications/schema/notifications.py:DispatchRequest`
+    on the CoPilot side."""
+
+    customer_code: str = Field(
+        ...,
+        max_length=64,
+        description="The alert's customer_code — scopes the route lookup.",
+    )
+    alert_id: int = Field(..., description="The alert this investigation was for. Used as the idempotency key.")
+    trigger: NotificationTrigger = Field(
+        ...,
+        description=(
+            "Pick exactly one trigger per dispatch. Use "
+            "'severity_critical_or_high' when severity_assessment is Critical "
+            "or High; otherwise use 'investigation_complete'. Never call this "
+            "tool twice for the same alert."
+        ),
+    )
+    severity_assessment: SeverityAssessment = Field(
+        ...,
+        description="The report's assessed severity — used for route min_severity filtering.",
+    )
+    summary: str = Field(
+        ...,
+        description="One-paragraph human-readable summary. Renders into the default message template.",
+    )
+    report_url: Optional[str] = Field(
+        None, description="Optional deep link back to the full report in CoPilot."
+    )
+    alert_name: Optional[str] = Field(
+        None, description="Original alert title for context in the message body."
+    )
+
+
+# --------------------------------------------------------------------------- #
 # Server
 # --------------------------------------------------------------------------- #
 class CoPilotMCPServer:
@@ -187,6 +230,7 @@ class CoPilotMCPServer:
         self._register_ai_analyst_report_tools()
         self._register_ai_analyst_ioc_tools()
         self._register_ai_analyst_combined_tools()
+        self._register_notification_tools()
 
     # -- Customers ----------------------------------------------------- #
     def _register_customer_tools(self) -> None:
@@ -389,6 +433,40 @@ class CoPilotMCPServer:
                 return await self._run_tool(
                     "GetAlertAiAnalysisTool",
                     self._get_client().get_ai_analyst_alert_analysis(args.alert_id),
+                )
+
+    # -- Notifications dispatch ---------------------------------------- #
+    def _register_notification_tools(self) -> None:
+        if self._is_enabled("DispatchNotificationsTool"):
+
+            @self.app.tool(
+                name="DispatchNotificationsTool",
+                description=(
+                    "Fan out a completed investigation's report to the customer's configured "
+                    "notification destinations (Slack, Outlook, Teams, email, etc.). CoPilot "
+                    "owns the routing — pass the alert + report fields and CoPilot looks up "
+                    "matching routes, formats per channel, dispatches via SMTP or Shuffle, "
+                    "and writes an idempotent dispatch log entry. "
+                    "\n\n"
+                    "Call this exactly once per investigation, AFTER `SubmitAiAnalystReportTool` "
+                    "has succeeded. Pick the trigger based on severity_assessment: use "
+                    "'severity_critical_or_high' for Critical/High, otherwise "
+                    "'investigation_complete'. The call is best-effort — a failure response "
+                    "must NOT cause you to fail the investigation. "
+                    "\n\n"
+                    "Returns per-route outcomes including dispatched count, skipped count "
+                    "(idempotency hits), failed count, and any Shuffle execution_ids for "
+                    "forensic correlation. Wraps `POST /api/notifications/dispatch`."
+                ),
+            )
+            async def dispatch_notifications_tool(
+                args: DispatchNotificationsArgs,
+            ) -> List[Dict[str, Any]]:
+                return await self._run_tool(
+                    "DispatchNotificationsTool",
+                    self._get_client().dispatch_notifications(
+                        args.model_dump(exclude_none=True)
+                    ),
                 )
 
     # ------------------------------------------------------------------ #

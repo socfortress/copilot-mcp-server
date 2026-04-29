@@ -54,6 +54,12 @@ as MCP tools for use by SOC AI agents.
 |------|----------|-------------|
 | `GetAlertAiAnalysisTool` | `GET /api/ai_analyst/alert/{alert_id}` | One-shot: job + report + IOCs for an alert. |
 
+**Notifications**
+
+| Tool | Endpoint | Description |
+|------|----------|-------------|
+| `DispatchNotificationsTool` | `POST /api/notifications/dispatch` | Fan out a completed investigation's report to the customer's configured destinations (SMTP, Shuffle → Slack/Outlook/Teams/etc.). CoPilot owns the routing, formatting, and idempotency — call once after `SubmitAiAnalystReportTool` succeeds. |
+
 More tools (agents, healthcheck, threat intel, incidents, etc.) will be added incrementally.
 
 ## Installation
