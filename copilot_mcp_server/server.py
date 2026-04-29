@@ -148,7 +148,9 @@ class DispatchNotificationsArgs(BaseModel):
         max_length=64,
         description="The alert's customer_code — scopes the route lookup.",
     )
-    alert_id: int = Field(..., description="The alert this investigation was for. Used as the idempotency key.")
+    alert_id: int = Field(
+        ..., description="The alert this investigation was for. Used as the idempotency key."
+    )
     trigger: NotificationTrigger = Field(
         ...,
         description=(
@@ -464,9 +466,7 @@ class CoPilotMCPServer:
             ) -> List[Dict[str, Any]]:
                 return await self._run_tool(
                     "DispatchNotificationsTool",
-                    self._get_client().dispatch_notifications(
-                        args.model_dump(exclude_none=True)
-                    ),
+                    self._get_client().dispatch_notifications(args.model_dump(exclude_none=True)),
                 )
 
     # ------------------------------------------------------------------ #
