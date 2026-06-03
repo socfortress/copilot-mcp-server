@@ -7,6 +7,7 @@ import logging
 from typing import Any, Awaitable, Dict, List, Literal, Optional
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
 from copilot_mcp_server.client import CoPilotClient
@@ -210,7 +211,13 @@ class CoPilotMCPServer:
         name: str,
         coro: Awaitable[Any],
     ) -> List[Dict[str, Any]]:
-        """Execute an API coroutine and wrap its result as an MCP text response."""
+        """Execute an API coroutine and wrap its result as an MCP text response.
+
+        On failure, raise ToolError so FastMCP marks the result isError=true and
+        the backend's message (e.g. a 422 validation detail) reaches the agent
+        as a real tool failure it can retry on. Returning the error as a normal
+        text block instead would look like success and the agent could move on.
+        """
         try:
             data = await coro
             return [
@@ -221,7 +228,7 @@ class CoPilotMCPServer:
             ]
         except Exception as exc:  # noqa: BLE001
             logger.error("%s error: %s", name, exc)
-            return [{"type": "text", "text": f"Error: {exc}"}]
+            raise ToolError(f"{name} failed: {exc}") from exc
 
     # ------------------------------------------------------------------ #
     # Tool registration
