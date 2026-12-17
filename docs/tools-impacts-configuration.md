@@ -196,6 +196,18 @@ Two things to keep in mind:
 Whether the gateway can send a per-user header has not been verified: its repository was not
 available. The server side of it was verified with an MCP client that sends the header.
 
+The gateway can also allow or deny each tool, per user or per device running the MCP client
+(stated by the gateway's maintainer, not tested here). That filter and the server settings
+decide different things, and both stay in place:
+
+| Decision | Who takes it |
+|---|---|
+| Which tools a user or device may call | The gateway, among the tools the server instance registers. It can only narrow that set: a tool left out by `COPILOT_PROFILE`, `COPILOT_ENABLE_WRITES`, `COPILOT_READ_ONLY`, `COPILOT_DISABLED_CATEGORIES` or `COPILOT_DISABLED_TOOLS` cannot be allowed back by the gateway. |
+| Which customers' data a call returns, and who signs a write | CoPilot, from the account that makes the call. The gateway filter does not change this. With one shared account, every allowed user sees what that account sees and writes under its name. With `COPILOT_AUTH_MODE=forwarded`, each user sees and signs as their own CoPilot account. |
+
+A tool has the same name under every profile, so one gateway rule per tool name holds for
+every server instance.
+
 ### 3.4 Talon
 
 | Project | Impact |
