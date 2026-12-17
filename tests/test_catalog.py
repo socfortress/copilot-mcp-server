@@ -23,13 +23,15 @@ LEGACY_READS = {
     "ListAiAnalystIocsByCustomerTool",
     "GetAlertAiAnalysisTool",
 }
-LEGACY_WRITES = {
+AI_ANALYST_WRITES = {
     "CreateAiAnalystJobTool",
     "UpdateAiAnalystJobTool",
     "SubmitAiAnalystReportTool",
     "SubmitAiAnalystIocsTool",
-    "DispatchNotificationsTool",
 }
+# CoPilot allows the dispatch route to admin accounts only, and every profile
+# refuses an admin account: the tool is registered without a profile only.
+LEGACY_WRITES = AI_ANALYST_WRITES | {"DispatchNotificationsTool"}
 SHARED_READS = {
     "ListAlertsTool",
     "GetAlertTool",
@@ -67,8 +69,8 @@ EXPECTED = {
     ("analyst", True): LEGACY_READS | SHARED_READS | SOC_READS | ANALYST_OPT_IN,
     ("customer", False): SHARED_READS | CUSTOMER_READS,
     ("customer", True): SHARED_READS | CUSTOMER_READS | CUSTOMER_OPT_IN,
-    ("agent", False): LEGACY_READS | LEGACY_WRITES | SHARED_READS | SOC_READS,
-    ("agent", True): LEGACY_READS | LEGACY_WRITES | SHARED_READS | SOC_READS | AGENT_OPT_IN,
+    ("agent", False): LEGACY_READS | AI_ANALYST_WRITES | SHARED_READS | SOC_READS,
+    ("agent", True): LEGACY_READS | AI_ANALYST_WRITES | SHARED_READS | SOC_READS | AGENT_OPT_IN,
 }
 
 
@@ -148,3 +150,16 @@ def test_annotations_tell_reads_from_writes():
     assert tool_annotations("SetAlertStatusTool")["readOnlyHint"] is False
     # Spends a quota: a client that auto-approves reads should still ask.
     assert tool_annotations("LookupIocTool")["readOnlyHint"] is False
+
+
+def test_admin_only_dispatch_is_in_no_profile():
+    for profile in ("analyst", "customer", "agent"):
+        selected = select_tools(ServerConfig(profile=profile, enable_writes=True))
+        assert "DispatchNotificationsTool" not in selected
+    assert "DispatchNotificationsTool" in select_tools(ServerConfig())
+
+
+@pytest.mark.parametrize("name", ["SubmitAiAnalystReportTool", "DispatchNotificationsTool"])
+def test_tools_that_notify_people_are_marked_open_world(name):
+    assert tool_annotations(name)["openWorldHint"] is True
+    assert tool_annotations(name)["readOnlyHint"] is False

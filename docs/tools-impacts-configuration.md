@@ -53,9 +53,9 @@ output format.
 | `GetAlertAiAnalysisTool` | none, analyst, agent | Reads job, report and IOCs of an alert in one call. | |
 | `CreateAiAnalystJobTool` | none, agent | Registers an investigation job. | **Write.** |
 | `UpdateAiAnalystJobTool` | none, agent | Updates a job's status. | **Write.** |
-| `SubmitAiAnalystReportTool` | none, agent | Stores an investigation report. | **Write.** A second report for the same job is refused (409). |
+| `SubmitAiAnalystReportTool` | none, agent | Stores an investigation report. | **Write. Reaches real people:** when the report is stored, CoPilot itself sends the customer's notifications (email, Slack or Teams, as the customer has them set up). A second report for the same job is refused (409). |
 | `SubmitAiAnalystIocsTool` | none, agent | Stores the IOCs of a report. | **Write.** |
-| `DispatchNotificationsTool` | none, agent | Sends a finished report to the customer's destinations. | **Write. Reaches real people** by email, Slack or Teams. |
+| `DispatchNotificationsTool` | none | Sends a finished report to the customer's destinations. | **Write. Reaches real people** by email, Slack or Teams. CoPilot allows it to admin accounts only, and every profile refuses an admin account, so no profile offers it. It is not needed after `SubmitAiAnalystReportTool`: CoPilot already sends the same notification, once. |
 
 None of these is available to the `customer` profile: their backend routes admit only
 `admin` and `analyst`.
@@ -355,15 +355,30 @@ Verified by running it:
   of its own request, on FastMCP 2.14, 3.4 and 4.2.
 - `COPILOT_PROFILE=auto` picks `customer` for a portal user and `analyst` for an analyst.
 - The route check of section 3.2 passes against the backend's OpenAPI document.
+- `ListCasesTool` on 266 cases, as an analyst of one customer, an analyst of two and a
+  portal user: with and without filters, every page read to the end gives exactly the cases
+  the database holds for that account, and `total_matching` is right.
+- All 14 original tools with no profile and an admin account, the write tools included.
+  Under the `agent` profile, a non-admin analyst creates a job, stores a report and its
+  IOCs, and is refused on another customer's alert. Storing the report queued one
+  notification in CoPilot.
+- A responder account works under `analyst` and is refused under `customer`.
+- A portal user marked read-only reads, and CoPilot refuses each of its writes (403).
+- The server does not start with: a scheduler account under a profile, a disabled account,
+  a wrong password, a service account with 2FA, a portal account that must change its
+  password. A staff account that must change its password still works.
+- A role changed while the server runs (recheck shortened to two seconds for the test): an
+  analyst promoted to admin is refused on the next call, and admitted again once demoted.
+- A token CoPilot rejects in the middle of a session leads to one new login, and the call
+  succeeds.
+- An identifier with `..`, `/`, `?` or `%2F` is refused before any request leaves the server.
 
 Not verified:
 
 - `GetAgentVulnerabilitiesTool` and `GetAgentScaTool`: the test backend had no Wazuh Manager.
   The calls reach the right routes and the backend answers that Wazuh cannot be reached.
 - `LookupIocTool`: the test backend had no license. The call reaches the route.
-- `DispatchNotificationsTool` and the other original write tools: unchanged, not run again.
 - The MCP Gateway (section 3.3) and both Talon versions (section 3.4).
-- A responder account, an account with 2FA, and a portal user marked read-only.
-- `ListCasesTool` on more than a few cases: the paging was tested against a fake backend
-  only. The test backend had six cases.
-- An account whose role changes while it is in use: tested against a fake backend only.
+- An account that logs in with 2FA or a passkey and then forwards its token: only the
+  refusal of a service account with 2FA was run.
+- `ListCasesTool` beyond its limit of 1000 cases: run on 266 cases.

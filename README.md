@@ -42,7 +42,8 @@ fit the profile. With no profile an admin account only logs a warning.
 
 ### Original tools
 
-Available with no profile, and to `analyst` (read tools only) and `agent`.
+Available with no profile, and to `analyst` (read tools only) and `agent` (all but
+`DispatchNotificationsTool`, which CoPilot allows to admin accounts only).
 
 **Customers**
 
@@ -64,7 +65,7 @@ Available with no profile, and to `analyst` (read tools only) and `agent`.
 
 | Tool | Endpoint | Description |
 |------|----------|-------------|
-| `SubmitAiAnalystReportTool` | `POST /api/ai_analyst/reports` | Submit a markdown investigation report with severity and recommended actions. |
+| `SubmitAiAnalystReportTool` | `POST /api/ai_analyst/reports` | Submit a markdown investigation report with severity and recommended actions. On current CoPilot versions, storing the report also sends the customer's notifications. |
 | `ListAiAnalystReportsByAlertTool` | `GET /api/ai_analyst/reports/alert/{alert_id}` | List all reports for an alert. |
 
 **AI Analyst — IOCs**

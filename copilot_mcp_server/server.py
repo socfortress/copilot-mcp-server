@@ -458,7 +458,9 @@ class CoPilotMCPServer:
                 annotations=tool_annotations("SubmitAiAnalystReportTool"),
                 description=(
                     "Submit the markdown investigation report, severity assessment, and "
-                    "recommended actions produced by the AI analyst for a given job/alert."
+                    "recommended actions produced by the AI analyst for a given job/alert. "
+                    "On current CoPilot versions, storing the report also sends the "
+                    "customer's configured notifications (email, Slack, Teams)."
                 ),
             )
             async def submit_report_tool(args: SubmitReportArgs) -> List[Dict[str, Any]]:

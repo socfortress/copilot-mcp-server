@@ -32,6 +32,7 @@ class ToolSpec:
         legacy: True for the tools registered when no profile is set.
         opt_in: True when the tool also needs `COPILOT_ENABLE_WRITES=true`.
         costly: True when the tool changes nothing but spends a quota.
+        notifies: True when the call makes CoPilot send a message to people.
     """
 
     name: str
@@ -41,6 +42,7 @@ class ToolSpec:
     legacy: bool = False
     opt_in: bool = False
     costly: bool = False
+    notifies: bool = False
 
 
 def _profiles(*names: str) -> FrozenSet[str]:
@@ -63,12 +65,14 @@ TOOLS: List[ToolSpec] = [
     ToolSpec("GetAiAnalystJobTool", "ai_analyst", profiles=_SOC, legacy=True),
     ToolSpec("ListAiAnalystJobsByAlertTool", "ai_analyst", profiles=_SOC, legacy=True),
     ToolSpec("ListAiAnalystJobsByCustomerTool", "ai_analyst", profiles=_SOC, legacy=True),
+    # CoPilot queues the customer's notifications when a report is stored.
     ToolSpec(
         "SubmitAiAnalystReportTool",
         "ai_analyst",
         write=True,
         profiles=_profiles(AGENT),
         legacy=True,
+        notifies=True,
     ),
     ToolSpec("ListAiAnalystReportsByAlertTool", "ai_analyst", profiles=_SOC, legacy=True),
     ToolSpec(
@@ -78,12 +82,14 @@ TOOLS: List[ToolSpec] = [
     ToolSpec("ListAiAnalystIocsByAlertTool", "ai_analyst", profiles=_SOC, legacy=True),
     ToolSpec("ListAiAnalystIocsByCustomerTool", "ai_analyst", profiles=_SOC, legacy=True),
     ToolSpec("GetAlertAiAnalysisTool", "ai_analyst", profiles=_SOC, legacy=True),
+    # In no profile: CoPilot allows this route to admin accounts only, and every
+    # profile refuses an admin account. It stays for a server run without a profile.
     ToolSpec(
         "DispatchNotificationsTool",
         "notifications",
         write=True,
-        profiles=_profiles(AGENT),
         legacy=True,
+        notifies=True,
     ),
     # -- Read tools --
     ToolSpec("ListAlertsTool", "alerts", profiles=_ALL),
@@ -165,5 +171,5 @@ def tool_annotations(name: str) -> Dict[str, Any]:
     return {
         "readOnlyHint": not (spec.write or spec.costly),
         "destructiveHint": False,
-        "openWorldHint": spec.costly or spec.category == "notifications",
+        "openWorldHint": spec.costly or spec.notifies,
     }
