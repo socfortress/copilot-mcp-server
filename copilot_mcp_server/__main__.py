@@ -10,7 +10,8 @@ from dotenv import load_dotenv
 
 from copilot_mcp_server import __version__
 from copilot_mcp_server.config import Config
-from copilot_mcp_server.server import CoPilotMCPServer
+from copilot_mcp_server.exceptions import CoPilotMCPError
+from copilot_mcp_server.server import CoPilotMCPServer, resolve_profile
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +42,11 @@ def main() -> None:
     load_dotenv()
 
     args = create_parser().parse_args()
-    config = Config.from_env()
+    try:
+        config = Config.from_env()
+    except CoPilotMCPError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     if args.copilot_url:
         config.copilot.url = args.copilot_url.rstrip("/")
@@ -59,10 +64,15 @@ def main() -> None:
     if args.log_level:
         config.server.log_level = args.log_level
 
-    config.validate()
     config.setup_logging()
-
-    server = CoPilotMCPServer(config)
+    try:
+        config.validate()
+        resolve_profile(config)
+        server = CoPilotMCPServer(config)
+    except CoPilotMCPError as exc:
+        # A wrong setting or a refused account: say why and stop, without a traceback.
+        logger.error("%s", exc)
+        sys.exit(1)
     server.start()
 
 

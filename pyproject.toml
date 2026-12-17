@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "copilot-mcp-server"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP (Model Context Protocol) server for SOCFortress CoPilot API"
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 authors = [
     { name = "SOCFortress", email = "info@socfortress.co" },
 ]
@@ -19,15 +19,13 @@ classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Security",
 ]
 dependencies = [
-    "fastmcp>=0.4",
+    "fastmcp>=2.14",
     "httpx[http2]>=0.27",
     "pydantic>=2.7",
     "PyYAML>=6.0",
@@ -38,7 +36,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=7.0",
-    "pytest-asyncio>=0.21",
+    "pytest-asyncio>=0.24",
     "pytest-cov>=4.0",
     "black>=23.0",
     "isort>=5.12",
@@ -64,20 +62,21 @@ copilot_mcp_server = ["py.typed"]
 
 [tool.black]
 line-length = 100
-target-version = ["py38"]
+target-version = ["py310"]
 
 [tool.isort]
 profile = "black"
 line_length = 100
 
 [tool.mypy]
-python_version = "3.8"
+python_version = "3.10"
 strict = true
 warn_return_any = true
 warn_unused_configs = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "slow: marks tests as slow",
     "integration: marks tests as integration tests",

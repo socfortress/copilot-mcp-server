@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
-from datetime import datetime, timedelta
-from typing import Any, Dict, Optional
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import quote
 
 import httpx
 
-from copilot_mcp_server.config import CoPilotConfig
+from copilot_mcp_server._version import __version__
+from copilot_mcp_server.access import AccessPolicy, decode_claims, token_scopes
+from copilot_mcp_server.config import AUTH_FORWARDED, AUTH_SERVICE, CoPilotConfig
 from copilot_mcp_server.exceptions import (
     CoPilotAPIError,
     CoPilotAuthenticationError,
+    CoPilotLoginRefusedError,
     CoPilotTwoFactorRequiredError,
 )
 
@@ -21,18 +27,75 @@ logger = logging.getLogger(__name__)
 TOKEN_LIFETIME_MINUTES = 1440
 TOKEN_REFRESH_BUFFER_SECONDS = 300
 
+USER_AGENT = f"copilot-mcp-server/{__version__}"
+
+# How long an account that passed the access checks is trusted before they run again.
+ACCESS_CACHE_SECONDS = 300
+ACCESS_CACHE_MAX_ENTRIES = 1000
+
+INCIDENTS = "/api/incidents/db_operations"
+
+# CoPilot has two password logins. Staff accounts (analyst, responder, admin) use the
+# first; it answers 403 to a customer_user, who logs in on the second.
+LOGIN_STAFF = "staff"
+LOGIN_PORTAL = "portal"
+#: Try the staff login, then the portal one. For `COPILOT_PROFILE=auto`.
+LOGIN_AUTO = "auto"
+_LOGIN_ROUTES = {
+    LOGIN_STAFF: ["/api/auth/token"],
+    LOGIN_PORTAL: ["/api/auth/token/customer-portal"],
+    LOGIN_AUTO: ["/api/auth/token", "/api/auth/token/customer-portal"],
+}
+
+
+def _segment(value: Any) -> str:
+    """Encode a value for use as one path segment."""
+    return quote(str(value), safe="")
+
+
+def _clean(params: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Drop the query parameters that were not given."""
+    if not params:
+        return None
+    cleaned = {k: v for k, v in params.items() if v is not None and v != []}
+    return cleaned or None
+
 
 class CoPilotClient:
     """Async client wrapping the CoPilot REST API.
 
-    Handles OAuth2 password-grant authentication and JWT token caching/refresh.
+    In `service` mode it logs in with the configured username and password
+    (OAuth2 password grant) and caches the JWT. In `forwarded` mode it never
+    logs in: `token_provider` returns the CoPilot token of the current request.
+
+    Before any call, `access_policy` decides whether the account behind the
+    token may use the server at all.
     """
 
-    def __init__(self, config: CoPilotConfig) -> None:
+    def __init__(
+        self,
+        config: CoPilotConfig,
+        *,
+        auth_mode: str = AUTH_SERVICE,
+        login: str = LOGIN_STAFF,
+        token_provider: Optional[Callable[[], str]] = None,
+        access_policy: Optional[AccessPolicy] = None,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+    ) -> None:
+        if auth_mode == AUTH_FORWARDED and token_provider is None:
+            raise ValueError("forwarded mode needs a token_provider")
+        if login not in _LOGIN_ROUTES:
+            raise ValueError(f"unknown login '{login}'")
         self.config = config
+        self.auth_mode = auth_mode
+        self.login = login
+        self._token_provider = token_provider
+        self._access_policy = access_policy
+        self._transport = transport
         self._client: Optional[httpx.AsyncClient] = None
         self._token: Optional[str] = None
         self._token_expiry: Optional[datetime] = None
+        self._access_ok: Dict[str, float] = {}
 
     # ------------------------------------------------------------------ #
     # Lifecycle
@@ -43,6 +106,8 @@ class CoPilotClient:
                 verify=self.config.ssl_verify,
                 timeout=self.config.timeout,
                 http2=True,
+                headers={"User-Agent": USER_AGENT},
+                transport=self._transport,
             )
         return self._client
 
@@ -66,29 +131,40 @@ class CoPilotClient:
             not force
             and self._token
             and self._token_expiry
-            and datetime.utcnow() + timedelta(seconds=TOKEN_REFRESH_BUFFER_SECONDS)
+            and datetime.now(timezone.utc) + timedelta(seconds=TOKEN_REFRESH_BUFFER_SECONDS)
             < self._token_expiry
         ):
             return self._token
 
-        token_url = f"{self.config.url}/api/auth/token"
-        logger.info("Authenticating to CoPilot at %s", token_url)
-
         client = await self._get_client()
-        try:
-            response = await client.post(
-                token_url,
-                data={
-                    "username": self.config.username,
-                    "password": self.config.password,
-                },
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
-        except httpx.HTTPError as exc:
-            raise CoPilotAuthenticationError(
-                f"Failed to reach CoPilot auth endpoint: {exc}"
-            ) from exc
+        routes = _LOGIN_ROUTES[self.login]
+        for position, route in enumerate(routes):
+            token_url = f"{self.config.url}{route}"
+            logger.info("Authenticating to CoPilot at %s", token_url)
+            try:
+                response = await client.post(
+                    token_url,
+                    data={
+                        "username": self.config.username,
+                        "password": self.config.password,
+                    },
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+            except httpx.HTTPError as exc:
+                raise CoPilotAuthenticationError(
+                    f"Failed to reach CoPilot auth endpoint: {exc}"
+                ) from exc
+            # 403 means the account belongs to the other login. Any other answer is final.
+            if response.status_code == 403 and position + 1 < len(routes):
+                continue
+            if response.status_code == 200 and len(routes) > 1:
+                self.login = LOGIN_PORTAL if position else LOGIN_STAFF
+            break
 
+        if 400 <= response.status_code < 500:
+            raise CoPilotLoginRefusedError(
+                f"CoPilot authentication failed ({response.status_code}): {response.text}"
+            )
         if response.status_code != 200:
             raise CoPilotAuthenticationError(
                 f"CoPilot authentication failed ({response.status_code}): {response.text}"
@@ -102,6 +178,12 @@ class CoPilotClient:
                 "Disable 2FA on the service account or use an account without 2FA."
             )
 
+        if payload.get("must_change_password"):
+            raise CoPilotLoginRefusedError(
+                "The CoPilot account must change its password before it can be used: "
+                "log in to the Customer Portal once and set a new password."
+            )
+
         token = payload.get("access_token")
         if not token:
             raise CoPilotAuthenticationError(
@@ -109,7 +191,7 @@ class CoPilotClient:
             )
 
         self._token = token
-        self._token_expiry = datetime.utcnow() + timedelta(minutes=TOKEN_LIFETIME_MINUTES)
+        self._token_expiry = datetime.now(timezone.utc) + timedelta(minutes=TOKEN_LIFETIME_MINUTES)
         logger.info("Obtained CoPilot JWT (expires ~%s UTC)", self._token_expiry.isoformat())
         return token
 
@@ -117,20 +199,66 @@ class CoPilotClient:
         """Force a token refresh and return the new token."""
         return await self._refresh_token(force=True)
 
+    async def _current_token(self, force_refresh: bool = False) -> str:
+        """Return the token to use for the current call."""
+        if self.auth_mode == AUTH_FORWARDED:
+            assert self._token_provider is not None
+            return self._token_provider()
+        return await self._refresh_token(force=force_refresh)
+
+    async def _ensure_access(self, token: str) -> None:
+        """Run the account checks for a token, once every few minutes.
+
+        The result is remembered per token, so a customer user's assignments
+        are read again after `ACCESS_CACHE_SECONDS` and a change is picked up.
+        A refusal is never remembered.
+        """
+        if self._access_policy is None:
+            return
+        key = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        now = time.monotonic()
+        if self._access_ok.get(key, 0.0) > now:
+            return
+
+        self._access_policy.check_scopes(token_scopes(token))
+        if self._access_policy.needs_customer_lookup:
+            me = await self._send("GET", "/api/customer_portal/me", token)
+            customers = me.get("customers", []) if isinstance(me, dict) else []
+            self._access_policy.check_customers(
+                str(c["customer_code"])
+                for c in customers
+                if isinstance(c, dict) and c.get("customer_code")
+            )
+
+        if len(self._access_ok) >= ACCESS_CACHE_MAX_ENTRIES:
+            self._access_ok = {k: v for k, v in self._access_ok.items() if v > now}
+            if len(self._access_ok) >= ACCESS_CACHE_MAX_ENTRIES:
+                self._access_ok.clear()
+        self._access_ok[key] = now + ACCESS_CACHE_SECONDS
+
+    async def identity(self) -> Dict[str, Any]:
+        """Log in and return the account's username and scopes, after the access checks.
+
+        Used at startup in `service` mode, to fail early on an account the
+        profile refuses and to resolve `COPILOT_PROFILE=auto`.
+        """
+        token = await self._current_token()
+        await self._ensure_access(token)
+        claims = decode_claims(token) or {}
+        return {"username": claims.get("sub"), "scopes": token_scopes(token)}
+
     # ------------------------------------------------------------------ #
     # Generic request helper
     # ------------------------------------------------------------------ #
-    async def request(
+    async def _send_raw(
         self,
         method: str,
         endpoint: str,
+        token: str,
         *,
         params: Optional[Dict[str, Any]] = None,
         json: Optional[Dict[str, Any]] = None,
-        retry_on_auth: bool = True,
-    ) -> Any:
-        """Execute an authenticated API request and return the parsed JSON body."""
-        token = await self._refresh_token()
+    ) -> httpx.Response:
         url = f"{self.config.url}{endpoint}"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -141,39 +269,79 @@ class CoPilotClient:
 
         client = await self._get_client()
         try:
-            response = await client.request(
+            return await client.request(
                 method,
                 url,
-                params=params,
+                params=_clean(params),
                 json=json,
                 headers=headers,
             )
         except httpx.HTTPError as exc:
             raise CoPilotAPIError(f"HTTP error calling {method} {endpoint}: {exc}") from exc
 
-        if response.status_code == 401 and retry_on_auth:
-            logger.info("Got 401 from CoPilot — refreshing token and retrying once")
-            await self._refresh_token(force=True)
-            return await self.request(
-                method,
-                endpoint,
-                params=params,
-                json=json,
-                retry_on_auth=False,
-            )
-
+    @staticmethod
+    def _parse(response: httpx.Response, method: str, endpoint: str) -> Any:
         if response.status_code >= 400:
             raise CoPilotAPIError(
                 f"CoPilot API error ({response.status_code}) on {method} {endpoint}: "
                 f"{response.text}"
             )
-
         if not response.content:
             return None
         try:
             return response.json()
         except ValueError:
             return response.text
+
+    async def _send(
+        self,
+        method: str,
+        endpoint: str,
+        token: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        json: Optional[Dict[str, Any]] = None,
+    ) -> Any:
+        response = await self._send_raw(method, endpoint, token, params=params, json=json)
+        if response.status_code == 401:
+            raise CoPilotAuthenticationError(
+                f"CoPilot refused the token (401) on {method} {endpoint}: {response.text}"
+            )
+        return self._parse(response, method, endpoint)
+
+    async def request(
+        self,
+        method: str,
+        endpoint: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        json: Optional[Dict[str, Any]] = None,
+        retry_on_auth: bool = True,
+    ) -> Any:
+        """Execute an authenticated API request and return the parsed JSON body."""
+        token = await self._current_token()
+        await self._ensure_access(token)
+        response = await self._send_raw(method, endpoint, token, params=params, json=json)
+
+        if response.status_code == 401:
+            if self.auth_mode == AUTH_FORWARDED:
+                # The token belongs to the user: the server cannot renew it.
+                raise CoPilotAuthenticationError(
+                    "CoPilot refused the forwarded token (401). It is invalid or expired: "
+                    "log in to CoPilot again"
+                )
+            if retry_on_auth:
+                logger.info("Got 401 from CoPilot — refreshing token and retrying once")
+                await self._current_token(force_refresh=True)
+                return await self.request(
+                    method,
+                    endpoint,
+                    params=params,
+                    json=json,
+                    retry_on_auth=False,
+                )
+
+        return self._parse(response, method, endpoint)
 
     # ------------------------------------------------------------------ #
     # API methods — Customers
@@ -267,3 +435,185 @@ class CoPilotClient:
         route_id, trigger).
         """
         return await self.request("POST", "/api/notifications/dispatch", json=body)
+
+    # ------------------------------------------------------------------ #
+    # API methods — Alerts
+    # ------------------------------------------------------------------ #
+    async def list_alerts(self, params: Dict[str, Any]) -> Any:
+        """List alerts with combined filters (`GET .../alerts/filter`)."""
+        return await self.request("GET", f"{INCIDENTS}/alerts/filter", params=params)
+
+    async def get_alert(self, alert_id: int) -> Any:
+        """Read one alert (`GET .../alert/{alert_id}`)."""
+        return await self.request("GET", f"{INCIDENTS}/alert/{_segment(alert_id)}")
+
+    async def get_alert_filter_options(self) -> Any:
+        """Values usable as alert filters (`GET .../alerts/filter-options`).
+
+        Asset names are left out: a large tenant has thousands of them.
+        """
+        return await self.request(
+            "GET", f"{INCIDENTS}/alerts/filter-options", params={"include_assets": "false"}
+        )
+
+    async def add_alert_comment(self, alert_id: int, comment: str) -> Any:
+        """Comment on an alert (`POST .../alert/comment`).
+
+        The backend replaces `user_name` with the username of the token.
+        """
+        body = {"alert_id": alert_id, "comment": comment, "user_name": "mcp"}
+        return await self.request("POST", f"{INCIDENTS}/alert/comment", json=body)
+
+    async def set_alert_status(self, alert_id: int, status: str) -> Any:
+        """Set the status of one alert (`PUT .../alert/status`)."""
+        body = {"alert_id": alert_id, "status": status}
+        return await self.request("PUT", f"{INCIDENTS}/alert/status", json=body)
+
+    async def list_assignable_users(self) -> Any:
+        """Users an alert or case can be assigned to (`GET .../alert/available-users`)."""
+        return await self.request("GET", f"{INCIDENTS}/alert/available-users")
+
+    async def assign_alert(self, alert_id: int, assigned_to: str) -> Any:
+        """Assign one alert to a user (`PUT .../alert/assigned-to`)."""
+        body = {"alert_id": alert_id, "assigned_to": assigned_to}
+        return await self.request("PUT", f"{INCIDENTS}/alert/assigned-to", json=body)
+
+    # ------------------------------------------------------------------ #
+    # API methods — Cases
+    # ------------------------------------------------------------------ #
+    async def list_cases(self, params: Dict[str, Any]) -> Any:
+        """List cases, paged (`GET .../cases`)."""
+        return await self.request("GET", f"{INCIDENTS}/cases", params=params)
+
+    async def list_cases_by_assignee(
+        self, assigned_to: str, customer_codes: Optional[List[str]] = None
+    ) -> Any:
+        """List every case assigned to a user (`GET .../case/assigned-to/{user}`)."""
+        return await self.request(
+            "GET",
+            f"{INCIDENTS}/case/assigned-to/{_segment(assigned_to)}",
+            params={"customer_codes": customer_codes},
+        )
+
+    async def list_cases_by_asset(self, asset_name: str) -> Any:
+        """List every case with an alert on an asset (`GET .../case/asset/{asset}`)."""
+        return await self.request("GET", f"{INCIDENTS}/case/asset/{_segment(asset_name)}")
+
+    async def get_case(self, case_id: int) -> Any:
+        """Read one case (`GET .../case/{case_id}`)."""
+        return await self.request("GET", f"{INCIDENTS}/case/{_segment(case_id)}")
+
+    async def get_case_timeline(self, case_id: int, limit: int, offset: int) -> Any:
+        """Read the events of a case, newest first (`GET .../case/{case_id}/timeline`)."""
+        return await self.request(
+            "GET",
+            f"{INCIDENTS}/case/{_segment(case_id)}/timeline",
+            params={"limit": limit, "offset": offset},
+        )
+
+    async def add_case_comment(self, case_id: int, comment: str) -> Any:
+        """Comment on a case (`POST .../case/comment`).
+
+        The backend replaces `user_name` with the username of the token.
+        """
+        body = {"case_id": case_id, "comment": comment, "user_name": "mcp"}
+        return await self.request("POST", f"{INCIDENTS}/case/comment", json=body)
+
+    async def set_case_status(self, case_id: int, status: str) -> Any:
+        """Set the status of one case (`PUT .../case/status`).
+
+        `force` is never sent: closing a case with open mandatory tasks comes
+        back as a warning and the case stays open.
+        """
+        body = {"case_id": case_id, "status": status}
+        return await self.request("PUT", f"{INCIDENTS}/case/status", json=body)
+
+    async def assign_case(self, case_id: int, assigned_to: str) -> Any:
+        """Assign one case to a user (`PUT .../case/assigned-to`)."""
+        body = {"case_id": case_id, "assigned_to": assigned_to}
+        return await self.request("PUT", f"{INCIDENTS}/case/assigned-to", json=body)
+
+    async def create_case_from_alert(self, alert_id: int) -> Any:
+        """Open a case from an alert (`POST .../case/from-alert`)."""
+        return await self.request(
+            "POST", f"{INCIDENTS}/case/from-alert", json={"alert_id": alert_id}
+        )
+
+    # ------------------------------------------------------------------ #
+    # API methods — Agents
+    # ------------------------------------------------------------------ #
+    async def list_agents(self, params: Dict[str, Any]) -> Any:
+        """List agents (`GET /api/agents`)."""
+        return await self.request("GET", "/api/agents", params=params)
+
+    async def get_agent(self, agent_id: str) -> Any:
+        """Read one agent by id (`GET /api/agents/{agent_id}`)."""
+        return await self.request("GET", f"/api/agents/{_segment(agent_id)}")
+
+    async def get_agent_by_hostname(self, hostname: str) -> Any:
+        """Read one agent by hostname (`GET /api/agents/hostname/{hostname}`)."""
+        return await self.request("GET", f"/api/agents/hostname/{_segment(hostname)}")
+
+    async def get_agent_vulnerabilities(self, agent_id: str, severity: str) -> Any:
+        """Vulnerabilities of an agent (`GET /api/agents/{id}/vulnerabilities/{severity}`)."""
+        return await self.request(
+            "GET", f"/api/agents/{_segment(agent_id)}/vulnerabilities/{_segment(severity)}"
+        )
+
+    async def get_agent_sca(self, agent_id: str, policy_id: Optional[str] = None) -> Any:
+        """Configuration assessment of an agent (`GET /api/agents/{id}/sca`)."""
+        return await self.request(
+            "GET", f"/api/agents/{_segment(agent_id)}/sca", params={"policy_id": policy_id}
+        )
+
+    async def get_agent_health(self, source: str, params: Dict[str, Any]) -> Any:
+        """Agents seen and not seen in a time window (`GET /api/healthcheck/{source}`)."""
+        return await self.request("GET", f"/api/healthcheck/{_segment(source)}", params=params)
+
+    # ------------------------------------------------------------------ #
+    # API methods — SOC management
+    # ------------------------------------------------------------------ #
+    async def get_soc_dashboard(self, params: Dict[str, Any]) -> Any:
+        """SOC figures for a period (`GET /api/soc_management/dashboard`)."""
+        return await self.request("GET", "/api/soc_management/dashboard", params=params)
+
+    async def list_sla_attention(self, params: Dict[str, Any]) -> Any:
+        """Open items past or near their SLA (`GET /api/soc_management/attention`)."""
+        return await self.request("GET", "/api/soc_management/attention", params=params)
+
+    # ------------------------------------------------------------------ #
+    # API methods — Customer portal
+    # ------------------------------------------------------------------ #
+    async def get_portal_me(self) -> Any:
+        """The portal user and their customers (`GET /api/customer_portal/me`)."""
+        return await self.request("GET", "/api/customer_portal/me")
+
+    async def get_customer_ai_report(self, alert_id: int) -> Any:
+        """AI findings of an alert, as the customer may see them.
+
+        `GET /api/customer_portal/ai_reports/alert/{alert_id}`
+        """
+        return await self.request(
+            "GET", f"/api/customer_portal/ai_reports/alert/{_segment(alert_id)}"
+        )
+
+    async def ask_soc_about_alert(self, alert_id: int, body: Dict[str, Any]) -> Any:
+        """Ask the SOC about an alert (`POST /api/customer_portal/soc_requests/alert/{id}`)."""
+        return await self.request(
+            "POST", f"/api/customer_portal/soc_requests/alert/{_segment(alert_id)}", json=body
+        )
+
+    async def ask_soc_about_case(self, case_id: int, body: Dict[str, Any]) -> Any:
+        """Ask the SOC about a case (`POST /api/customer_portal/soc_requests/case/{id}`)."""
+        return await self.request(
+            "POST", f"/api/customer_portal/soc_requests/case/{_segment(case_id)}", json=body
+        )
+
+    # ------------------------------------------------------------------ #
+    # API methods — Threat intel
+    # ------------------------------------------------------------------ #
+    async def lookup_ioc(self, ioc_value: str) -> Any:
+        """Check an IOC against SOCFortress threat intel (`POST /api/threat_intel/socfortress`)."""
+        return await self.request(
+            "POST", "/api/threat_intel/socfortress", json={"ioc_value": ioc_value}
+        )

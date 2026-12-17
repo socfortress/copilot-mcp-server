@@ -2,16 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
+import ipaddress
 import json
 import logging
-from typing import Any, Awaitable, Dict, List, Literal, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.dependencies import get_http_headers
 from pydantic import BaseModel, Field
 
-from copilot_mcp_server.client import CoPilotClient
-from copilot_mcp_server.config import Config
+from copilot_mcp_server._version import __version__
+from copilot_mcp_server.access import AccessPolicy, profile_for_scopes
+from copilot_mcp_server.catalog import CUSTOMER, TOOLS_BY_NAME, select_tools, tool_annotations
+from copilot_mcp_server.client import LOGIN_AUTO, LOGIN_PORTAL, LOGIN_STAFF, CoPilotClient
+from copilot_mcp_server.config import (
+    AUTH_FORWARDED,
+    AUTH_SERVICE,
+    PROFILE_AUTO,
+    TRANSPORT_HTTP,
+    Config,
+)
+from copilot_mcp_server.exceptions import (
+    ConfigurationError,
+    CoPilotAccessDeniedError,
+    CoPilotAuthenticationError,
+    CoPilotLoginRefusedError,
+    CoPilotMCPError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -181,21 +200,89 @@ class DispatchNotificationsArgs(BaseModel):
 # Server
 # --------------------------------------------------------------------------- #
 class CoPilotMCPServer:
-    """MCP server that exposes the SOCFortress CoPilot API as tools."""
+    """MCP server that exposes the SOCFortress CoPilot API as tools.
 
-    def __init__(self, config: Config) -> None:
+    The configuration decides which tools exist (`catalog.select_tools`). A
+    tool that is not selected is never registered, so an MCP client cannot
+    see or call it.
+    """
+
+    def __init__(self, config: Config, client: Optional[CoPilotClient] = None) -> None:
+        if config.server.profile == PROFILE_AUTO:
+            raise ConfigurationError(
+                "COPILOT_PROFILE=auto must be resolved before the server is built: "
+                "use create_server(), or resolve_profile() first"
+            )
         self.config = config
-        self._client: Optional[CoPilotClient] = None
-        self.app = FastMCP(name="CoPilot MCP Server", version="0.1.0")
+        self._client: Optional[CoPilotClient] = client
+        self._enabled = set(select_tools(config.server))
+        self.app = FastMCP(name="CoPilot MCP Server", version=__version__)
         self._register_tools()
+        self._log_setup()
 
     # ------------------------------------------------------------------ #
     # Helpers
     # ------------------------------------------------------------------ #
     def _get_client(self) -> CoPilotClient:
         if self._client is None:
-            self._client = CoPilotClient(self.config.copilot)
+            self._client = build_client(self.config, token_provider=self._forwarded_token)
         return self._client
+
+    def _forwarded_token(self) -> str:
+        """Return the CoPilot token the current HTTP request carries.
+
+        Used in `forwarded` mode only. A request without a token is refused:
+        falling back to a shared account would hand that account's access to
+        anyone who reaches the port.
+        """
+        header = self.config.server.token_header
+        value = bearer_token(get_http_headers(include_all=True).get(header.lower(), ""))
+        if not value:
+            raise CoPilotAuthenticationError(
+                f"No CoPilot token in the '{header}' header. This server uses the token of "
+                "each request (COPILOT_AUTH_MODE=forwarded) and has no account of its own"
+            )
+        return value
+
+    def _log_setup(self) -> None:
+        server = self.config.server
+        logger.info(
+            "Profile: %s. Tools registered: %d. Auth mode: %s. Transport: %s.",
+            server.profile or "none (pre-profile tool set)",
+            len(self._enabled),
+            server.auth_mode,
+            server.transport,
+        )
+        unknown = sorted(set(server.disabled_tools) - set(TOOLS_BY_NAME))
+        if unknown:
+            logger.warning("COPILOT_DISABLED_TOOLS names unknown tools: %s", ", ".join(unknown))
+        if server.enable_writes and server.profile is None:
+            logger.warning(
+                "COPILOT_ENABLE_WRITES=true has no effect without COPILOT_PROFILE: "
+                "the opt-in tools belong to a profile"
+            )
+        if server.enable_writes and server.read_only:
+            logger.warning(
+                "COPILOT_READ_ONLY=true wins over COPILOT_ENABLE_WRITES=true: "
+                "no write tool is registered"
+            )
+        opt_in_writes = sorted(
+            n for n in self._enabled if TOOLS_BY_NAME[n].write and TOOLS_BY_NAME[n].opt_in
+        )
+        if opt_in_writes and server.auth_mode == AUTH_SERVICE:
+            logger.warning(
+                "COPILOT_ENABLE_WRITES=true in service mode: every change is signed by the "
+                "service account '%s', whoever the user is. Write tools: %s",
+                self.config.copilot.username,
+                ", ".join(opt_in_writes),
+            )
+        if server.transport == TRANSPORT_HTTP and server.auth_mode == AUTH_SERVICE:
+            if not _is_loopback(server.http_host):
+                logger.warning(
+                    "HTTP transport in service mode on %s: everyone who reaches the port acts "
+                    "as the service account. Keep it on a private network.",
+                    server.http_host,
+                )
 
     @staticmethod
     def _safe_truncate(text: str, max_length: int = 32000) -> str:
@@ -204,14 +291,27 @@ class CoPilotMCPServer:
         return text[:max_length] + f"\n\n[... truncated {len(text) - max_length} characters ...]"
 
     def _is_enabled(self, name: str) -> bool:
-        return name not in self.config.server.disabled_tools
+        return name in self._enabled
 
-    async def _run_tool(
-        self,
-        name: str,
-        coro: Awaitable[Any],
-    ) -> List[Dict[str, Any]]:
-        """Execute an API coroutine and wrap its result as an MCP text response.
+    def _tool(self, name: str, description: str) -> Callable[[Callable[..., Any]], Any]:
+        """Register a function as the tool `name`, if the configuration selected it."""
+
+        def decorator(fn: Callable[..., Any]) -> Any:
+            if not self._is_enabled(name):
+                return fn
+            return self.app.tool(
+                name=name,
+                description=description,
+                annotations=tool_annotations(name),
+            )(fn)
+
+        return decorator
+
+    async def _run_text(self, name: str, coro: Awaitable[Any], compact: bool = True) -> str:
+        """Execute an API coroutine and return its result as JSON text.
+
+        The JSON is compact by default, so more of a large answer fits under
+        the length limit.
 
         On failure, raise ToolError so FastMCP marks the result isError=true and
         the backend's message (e.g. a 422 validation detail) reaches the agent
@@ -220,15 +320,26 @@ class CoPilotMCPServer:
         """
         try:
             data = await coro
-            return [
-                {
-                    "type": "text",
-                    "text": self._safe_truncate(json.dumps(data, indent=2, default=str)),
-                }
-            ]
+            if compact:
+                text = json.dumps(data, separators=(",", ":"), default=str)
+            else:
+                text = json.dumps(data, indent=2, default=str)
+            return self._safe_truncate(text)
         except Exception as exc:  # noqa: BLE001
             logger.error("%s error: %s", name, exc)
             raise ToolError(f"{name} failed: {exc}") from exc
+
+    async def _run_tool(
+        self,
+        name: str,
+        coro: Awaitable[Any],
+    ) -> List[Dict[str, Any]]:
+        """Execute an API coroutine and wrap its result as an MCP text response.
+
+        The pre-profile tools return this list-of-blocks shape and keep it, so
+        their output does not change. Newer tools return `_run_text` directly.
+        """
+        return [{"type": "text", "text": await self._run_text(name, coro, compact=False)}]
 
     # ------------------------------------------------------------------ #
     # Tool registration
@@ -240,6 +351,10 @@ class CoPilotMCPServer:
         self._register_ai_analyst_ioc_tools()
         self._register_ai_analyst_combined_tools()
         self._register_notification_tools()
+        # Imported here: the module needs CoPilotMCPServer to be defined.
+        from copilot_mcp_server.enduser_tools import register_enduser_tools
+
+        register_enduser_tools(self)
 
     # -- Customers ----------------------------------------------------- #
     def _register_customer_tools(self) -> None:
@@ -247,6 +362,7 @@ class CoPilotMCPServer:
 
             @self.app.tool(
                 name="GetCustomersTool",
+                annotations=tool_annotations("GetCustomersTool"),
                 description=(
                     "Fetch the list of customers from SOCFortress CoPilot. "
                     "Returns customer codes, names, contact details, and provisioning status."
@@ -261,6 +377,7 @@ class CoPilotMCPServer:
 
             @self.app.tool(
                 name="CreateAiAnalystJobTool",
+                annotations=tool_annotations("CreateAiAnalystJobTool"),
                 description=(
                     "Register a new AI analyst investigation job in CoPilot. "
                     "Call this before submitting a report or IOCs for an alert."
@@ -276,6 +393,7 @@ class CoPilotMCPServer:
 
             @self.app.tool(
                 name="UpdateAiAnalystJobTool",
+                annotations=tool_annotations("UpdateAiAnalystJobTool"),
                 description=(
                     "Update the status of an existing AI analyst job "
                     "(e.g. move from 'running' to 'completed' or 'failed')."
@@ -292,6 +410,7 @@ class CoPilotMCPServer:
 
             @self.app.tool(
                 name="GetAiAnalystJobTool",
+                annotations=tool_annotations("GetAiAnalystJobTool"),
                 description="Fetch a single AI analyst job by its job ID.",
             )
             async def get_ai_analyst_job_tool(args: GetJobArgs) -> List[Dict[str, Any]]:
@@ -304,6 +423,7 @@ class CoPilotMCPServer:
 
             @self.app.tool(
                 name="ListAiAnalystJobsByAlertTool",
+                annotations=tool_annotations("ListAiAnalystJobsByAlertTool"),
                 description="List all AI analyst investigation jobs associated with an alert.",
             )
             async def list_jobs_by_alert_tool(
@@ -318,6 +438,7 @@ class CoPilotMCPServer:
 
             @self.app.tool(
                 name="ListAiAnalystJobsByCustomerTool",
+                annotations=tool_annotations("ListAiAnalystJobsByCustomerTool"),
                 description="List all AI analyst investigation jobs for a customer.",
             )
             async def list_jobs_by_customer_tool(
@@ -334,6 +455,7 @@ class CoPilotMCPServer:
 
             @self.app.tool(
                 name="SubmitAiAnalystReportTool",
+                annotations=tool_annotations("SubmitAiAnalystReportTool"),
                 description=(
                     "Submit the markdown investigation report, severity assessment, and "
                     "recommended actions produced by the AI analyst for a given job/alert."
@@ -349,6 +471,7 @@ class CoPilotMCPServer:
 
             @self.app.tool(
                 name="ListAiAnalystReportsByAlertTool",
+                annotations=tool_annotations("ListAiAnalystReportsByAlertTool"),
                 description="List all AI analyst reports associated with a given alert.",
             )
             async def list_reports_by_alert_tool(
@@ -365,6 +488,7 @@ class CoPilotMCPServer:
 
             @self.app.tool(
                 name="SubmitAiAnalystIocsTool",
+                annotations=tool_annotations("SubmitAiAnalystIocsTool"),
                 description=(
                     "Submit extracted IOCs (IPs, domains, hashes, processes, URLs, users, "
                     "commands) for a report, including VirusTotal verdicts and scores."
@@ -380,6 +504,7 @@ class CoPilotMCPServer:
 
             @self.app.tool(
                 name="ListAiAnalystIocsByReportTool",
+                annotations=tool_annotations("ListAiAnalystIocsByReportTool"),
                 description="List all IOCs recorded for a specific AI analyst report.",
             )
             async def list_iocs_by_report_tool(
@@ -394,6 +519,7 @@ class CoPilotMCPServer:
 
             @self.app.tool(
                 name="ListAiAnalystIocsByAlertTool",
+                annotations=tool_annotations("ListAiAnalystIocsByAlertTool"),
                 description="List all IOCs recorded for a given alert across its reports.",
             )
             async def list_iocs_by_alert_tool(
@@ -408,6 +534,7 @@ class CoPilotMCPServer:
 
             @self.app.tool(
                 name="ListAiAnalystIocsByCustomerTool",
+                annotations=tool_annotations("ListAiAnalystIocsByCustomerTool"),
                 description=(
                     "List IOCs for a customer, optionally filtered by VirusTotal verdict "
                     "(malicious, suspicious, clean, unknown)."
@@ -429,6 +556,7 @@ class CoPilotMCPServer:
 
             @self.app.tool(
                 name="GetAlertAiAnalysisTool",
+                annotations=tool_annotations("GetAlertAiAnalysisTool"),
                 description=(
                     "Fetch the complete AI analysis bundle for an alert: the investigation "
                     "job, the latest report (summary, severity, recommended actions, full "
@@ -450,6 +578,7 @@ class CoPilotMCPServer:
 
             @self.app.tool(
                 name="DispatchNotificationsTool",
+                annotations=tool_annotations("DispatchNotificationsTool"),
                 description=(
                     "Fan out a completed investigation's report to the customer's configured "
                     "notification destinations (Slack, Outlook, Teams, email, etc.). CoPilot "
@@ -480,14 +609,187 @@ class CoPilotMCPServer:
     # Runtime
     # ------------------------------------------------------------------ #
     def start(self) -> None:
-        """Start the MCP server using stdio transport.
+        """Start the MCP server on the configured transport.
 
-        The server reads JSON-RPC messages from stdin and writes responses to stdout,
-        which is the standard transport for containerized / on-demand MCP servers
-        launched by an MCP host (Claude Desktop, LangChain MCP adapters, etc.).
+        `stdio`: the server reads JSON-RPC messages from stdin and writes
+        responses to stdout. This is the transport for an MCP host that
+        launches the server on demand (Claude Desktop, LangChain MCP adapters).
+
+        `http`: the server listens on `COPILOT_HTTP_HOST:COPILOT_HTTP_PORT`
+        (streamable HTTP, path `/mcp`).
         """
+        server = self.config.server
+        if server.transport == TRANSPORT_HTTP:
+            logger.info(
+                "Starting CoPilot MCP Server (http transport) on %s:%d",
+                server.http_host,
+                server.http_port,
+            )
+            kwargs: Dict[str, Any] = {"host": server.http_host, "port": server.http_port}
+            if server.auth_mode == AUTH_FORWARDED:
+                from starlette.middleware import Middleware
+
+                kwargs["middleware"] = [
+                    Middleware(RequireTokenMiddleware, header=server.token_header)
+                ]
+            self.app.run(transport="http", **kwargs)
+            return
         logger.info("Starting CoPilot MCP Server (stdio transport)")
         self.app.run()
+
+
+class RequireTokenMiddleware:
+    """Refuse an HTTP request that carries no token, before MCP sees it.
+
+    Used in `forwarded` mode. Whether the token is valid is the backend's
+    call, made when a tool runs. This only makes sure no request is served
+    without one.
+    """
+
+    def __init__(self, app: Any, header: str) -> None:
+        self.app = app
+        self.header_name = header
+        self.header = header.lower().encode("latin-1")
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http" or scope.get("method") == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
+        value = ""
+        for name, header_value in scope.get("headers", []):
+            if name.lower() == self.header:
+                value = bearer_token(header_value.decode("latin-1"))
+                break
+        if value:
+            await self.app(scope, receive, send)
+            return
+        body = json.dumps(
+            {"error": f"Missing CoPilot token in the '{self.header_name}' header"}
+        ).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                    (b"www-authenticate", b"Bearer"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+
+def bearer_token(header_value: str) -> str:
+    """Return the token of a header value, with or without the `Bearer` prefix."""
+    value = header_value.strip()
+    if value.lower() == "bearer":
+        return ""
+    if value[:7].lower() == "bearer ":
+        return value[7:].strip()
+    return value
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def login_for_profile(profile: Optional[str]) -> str:
+    """Which CoPilot login the service account uses.
+
+    A customer user cannot log in where staff does, so the `customer` profile
+    uses the Customer Portal login. `auto` tries both, staff first.
+    """
+    if profile == CUSTOMER:
+        return LOGIN_PORTAL
+    if profile == PROFILE_AUTO:
+        return LOGIN_AUTO
+    return LOGIN_STAFF
+
+
+def build_client(
+    config: Config, token_provider: Optional[Callable[[], str]] = None
+) -> CoPilotClient:
+    """Build the CoPilot client the configuration asks for."""
+    return CoPilotClient(
+        config.copilot,
+        auth_mode=config.server.auth_mode,
+        login=login_for_profile(config.server.profile),
+        token_provider=token_provider,
+        access_policy=AccessPolicy(config.server),
+    )
+
+
+async def resolve_profile_async(config: Config, client: Optional[CoPilotClient] = None) -> None:
+    """Check the service account against the profile before the server starts.
+
+    Does nothing in `forwarded` mode (there is no account to check until a
+    request arrives) or when no profile is set.
+
+    - `COPILOT_PROFILE=auto` is replaced by `customer` or `analyst`, from the
+      account's role. The login has to succeed.
+    - With an explicit profile, an account the profile refuses, or one CoPilot
+      does not let log in, stops the server. A backend that cannot be reached
+      only logs a warning: the same check runs again before every call.
+    """
+    server = config.server
+    if server.profile is None or server.auth_mode != AUTH_SERVICE:
+        return
+
+    own_client = client is None
+    if client is None:
+        # A client used only here: it lives in this event loop.
+        client = CoPilotClient(config.copilot, login=login_for_profile(server.profile))
+    try:
+        if server.profile == PROFILE_AUTO:
+            identity = await client.identity()
+            scopes = identity["scopes"]
+            if scopes is None:
+                raise CoPilotAccessDeniedError(
+                    "COPILOT_PROFILE=auto could not read the role from the CoPilot token"
+                )
+            server.profile = profile_for_scopes(scopes)
+            logger.info(
+                "COPILOT_PROFILE=auto resolved to '%s' for the account '%s'",
+                server.profile,
+                identity["username"],
+            )
+        # Run the full checks of the resolved profile.
+        client._access_policy = AccessPolicy(server)
+        client._access_ok.clear()
+        try:
+            await client.identity()
+        except (CoPilotAccessDeniedError, CoPilotLoginRefusedError):
+            # CoPilot answered and the account cannot be used: waiting will not help.
+            raise
+        except CoPilotMCPError as exc:
+            logger.warning(
+                "Could not check the CoPilot account at startup (%s). "
+                "The check runs again before every call.",
+                exc,
+            )
+    finally:
+        if own_client:
+            await client.close()
+
+
+def resolve_profile(config: Config) -> None:
+    """Blocking form of `resolve_profile_async`, for use before the server starts."""
+    if config.server.profile is None or config.server.auth_mode != AUTH_SERVICE:
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(resolve_profile_async(config))
+        return
+    raise ConfigurationError(
+        "resolve_profile() cannot run inside an event loop: await resolve_profile_async() instead"
+    )
 
 
 def create_server(config: Optional[Config] = None) -> CoPilotMCPServer:
@@ -496,4 +798,5 @@ def create_server(config: Optional[Config] = None) -> CoPilotMCPServer:
         config = Config.from_env()
     config.validate()
     config.setup_logging()
+    resolve_profile(config)
     return CoPilotMCPServer(config)
