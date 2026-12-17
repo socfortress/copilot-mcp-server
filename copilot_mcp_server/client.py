@@ -49,8 +49,21 @@ _LOGIN_ROUTES = {
 
 
 def _segment(value: Any) -> str:
-    """Encode a value for use as one path segment."""
-    return quote(str(value), safe="")
+    """Encode a value for use as exactly one path segment.
+
+    A value that could reach another route is refused: `..` is collapsed by
+    the HTTP client and an encoded `/` is decoded again by the server, so
+    either would turn `GET /api/agents/{agent_id}` into a different route.
+    """
+    text = str(value)
+    if (
+        not text.strip()
+        or text in (".", "..")
+        or any(char in text for char in "/\\?#%")
+        or any(ord(char) < 32 or ord(char) == 127 for char in text)
+    ):
+        raise ValueError(f"'{text}' cannot be used as an identifier in a CoPilot route")
+    return quote(text, safe="")
 
 
 def _clean(params: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -59,6 +72,10 @@ def _clean(params: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         return None
     cleaned = {k: v for k, v in params.items() if v is not None and v != []}
     return cleaned or None
+
+
+class _TokenRejected(CoPilotAuthenticationError):
+    """CoPilot answered 401 to a call made while checking the account."""
 
 
 class CoPilotClient:
@@ -160,6 +177,7 @@ class CoPilotClient:
             if response.status_code == 200 and len(routes) > 1:
                 self.login = LOGIN_PORTAL if position else LOGIN_STAFF
             break
+        portal_login = route == _LOGIN_ROUTES[LOGIN_PORTAL][0]
 
         if 400 <= response.status_code < 500:
             raise CoPilotLoginRefusedError(
@@ -170,7 +188,15 @@ class CoPilotClient:
                 f"CoPilot authentication failed ({response.status_code}): {response.text}"
             )
 
-        payload = response.json()
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict):
+            raise CoPilotAuthenticationError(
+                f"CoPilot auth endpoint {token_url} did not answer with JSON: "
+                "check that COPILOT_URL points at the CoPilot backend"
+            )
 
         if payload.get("requires_2fa"):
             raise CoPilotTwoFactorRequiredError(
@@ -178,7 +204,9 @@ class CoPilotClient:
                 "Disable 2FA on the service account or use an account without 2FA."
             )
 
-        if payload.get("must_change_password"):
+        # CoPilot sends this flag on both logins but enforces it for customer users only:
+        # a staff account that carries it works, and keeps working here.
+        if portal_login and payload.get("must_change_password"):
             raise CoPilotLoginRefusedError(
                 "The CoPilot account must change its password before it can be used: "
                 "log in to the Customer Portal once and set a new password."
@@ -187,7 +215,7 @@ class CoPilotClient:
         token = payload.get("access_token")
         if not token:
             raise CoPilotAuthenticationError(
-                f"CoPilot auth response did not include an access_token: {payload}"
+                "CoPilot auth response did not include an access_token"
             )
 
         self._token = token
@@ -221,6 +249,16 @@ class CoPilotClient:
             return
 
         self._access_policy.check_scopes(token_scopes(token))
+        if self._access_policy.profile is not None:
+            # The scopes in a token are those of the login. The backend reads the role
+            # again on every call, so an analyst made admin since then would get admin
+            # data with a token that still says analyst. Ask the backend for the role
+            # as it is now: a re-issued token carries it. The new token is not kept.
+            fresh = await self._send("GET", "/api/auth/refresh", token)
+            fresh_token = fresh.get("access_token") if isinstance(fresh, dict) else None
+            self._access_policy.check_scopes(
+                token_scopes(fresh_token) if isinstance(fresh_token, str) else None
+            )
         if self._access_policy.needs_customer_lookup:
             me = await self._send("GET", "/api/customer_portal/me", token)
             customers = me.get("customers", []) if isinstance(me, dict) else []
@@ -304,7 +342,7 @@ class CoPilotClient:
     ) -> Any:
         response = await self._send_raw(method, endpoint, token, params=params, json=json)
         if response.status_code == 401:
-            raise CoPilotAuthenticationError(
+            raise _TokenRejected(
                 f"CoPilot refused the token (401) on {method} {endpoint}: {response.text}"
             )
         return self._parse(response, method, endpoint)
@@ -320,10 +358,16 @@ class CoPilotClient:
     ) -> Any:
         """Execute an authenticated API request and return the parsed JSON body."""
         token = await self._current_token()
-        await self._ensure_access(token)
-        response = await self._send_raw(method, endpoint, token, params=params, json=json)
+        response: Optional[httpx.Response] = None
+        try:
+            await self._ensure_access(token)
+            response = await self._send_raw(method, endpoint, token, params=params, json=json)
+        except _TokenRejected:
+            # The token was refused while checking the account, before the call itself.
+            if self.auth_mode != AUTH_FORWARDED and not retry_on_auth:
+                raise
 
-        if response.status_code == 401:
+        if response is None or response.status_code == 401:
             if self.auth_mode == AUTH_FORWARDED:
                 # The token belongs to the user: the server cannot renew it.
                 raise CoPilotAuthenticationError(
@@ -341,6 +385,7 @@ class CoPilotClient:
                     retry_on_auth=False,
                 )
 
+        assert response is not None
         return self._parse(response, method, endpoint)
 
     # ------------------------------------------------------------------ #
@@ -359,11 +404,11 @@ class CoPilotClient:
 
     async def update_ai_analyst_job(self, job_id: str, body: Dict[str, Any]) -> Any:
         """Update an AI analyst job status (`PATCH /api/ai_analyst/jobs/{job_id}`)."""
-        return await self.request("PATCH", f"/api/ai_analyst/jobs/{job_id}", json=body)
+        return await self.request("PATCH", f"/api/ai_analyst/jobs/{_segment(job_id)}", json=body)
 
     async def get_ai_analyst_job(self, job_id: str) -> Any:
         """Get a specific AI analyst job (`GET /api/ai_analyst/jobs/{job_id}`)."""
-        return await self.request("GET", f"/api/ai_analyst/jobs/{job_id}")
+        return await self.request("GET", f"/api/ai_analyst/jobs/{_segment(job_id)}")
 
     async def list_ai_analyst_jobs_by_alert(self, alert_id: int) -> Any:
         """List all AI analyst jobs for an alert (`GET /api/ai_analyst/jobs/alert/{alert_id}`)."""
@@ -371,7 +416,7 @@ class CoPilotClient:
 
     async def list_ai_analyst_jobs_by_customer(self, customer_code: str) -> Any:
         """List all AI analyst jobs for a customer (`GET /api/ai_analyst/jobs/customer/{code}`)."""
-        return await self.request("GET", f"/api/ai_analyst/jobs/customer/{customer_code}")
+        return await self.request("GET", f"/api/ai_analyst/jobs/customer/{_segment(customer_code)}")
 
     # ------------------------------------------------------------------ #
     # API methods — AI Analyst: Reports
@@ -411,7 +456,7 @@ class CoPilotClient:
         params: Optional[Dict[str, Any]] = {"vt_verdict": vt_verdict} if vt_verdict else None
         return await self.request(
             "GET",
-            f"/api/ai_analyst/iocs/customer/{customer_code}",
+            f"/api/ai_analyst/iocs/customer/{_segment(customer_code)}",
             params=params,
         )
 
@@ -482,22 +527,13 @@ class CoPilotClient:
     # API methods — Cases
     # ------------------------------------------------------------------ #
     async def list_cases(self, params: Dict[str, Any]) -> Any:
-        """List cases, paged (`GET .../cases`)."""
+        """List cases, paged (`GET .../cases`).
+
+        The backend's routes by status, assignee and asset are not used: for an
+        account scoped to customers they filter one page of this list, so they
+        miss every match beyond it.
+        """
         return await self.request("GET", f"{INCIDENTS}/cases", params=params)
-
-    async def list_cases_by_assignee(
-        self, assigned_to: str, customer_codes: Optional[List[str]] = None
-    ) -> Any:
-        """List every case assigned to a user (`GET .../case/assigned-to/{user}`)."""
-        return await self.request(
-            "GET",
-            f"{INCIDENTS}/case/assigned-to/{_segment(assigned_to)}",
-            params={"customer_codes": customer_codes},
-        )
-
-    async def list_cases_by_asset(self, asset_name: str) -> Any:
-        """List every case with an alert on an asset (`GET .../case/asset/{asset}`)."""
-        return await self.request("GET", f"{INCIDENTS}/case/asset/{_segment(asset_name)}")
 
     async def get_case(self, case_id: int) -> Any:
         """Read one case (`GET .../case/{case_id}`)."""

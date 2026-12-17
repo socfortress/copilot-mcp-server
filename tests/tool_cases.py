@@ -408,10 +408,11 @@ TOOL_CASES = [
 
 #: Routes some tools reach besides the one of their sample call.
 EXTRA_ROUTES = [
-    ("GET", f"{API}/case/assigned-to/{{assigned_to}}"),
-    ("GET", f"{API}/case/asset/{{asset_name}}"),
     ("GET", "/api/agents/hostname/{hostname}"),
     ("GET", "/api/healthcheck/wazuh"),
     ("POST", "/api/customer_portal/soc_requests/case/{case_id}"),
     ("POST", "/api/auth/token"),
+    ("POST", "/api/auth/token/customer-portal"),
+    ("GET", "/api/auth/refresh"),
+    ("GET", "/api/customer_portal/me"),
 ]

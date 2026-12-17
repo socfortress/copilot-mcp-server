@@ -177,50 +177,51 @@ def paged_cases(cases: List[Dict[str, Any]]):
     return route
 
 
-async def test_list_cases_by_asset_narrows_and_pages_the_complete_list():
+async def test_list_cases_by_asset_and_assignee_look_beyond_the_first_page():
+    """The backend's own routes by asset and assignee filter one page of 25 for a
+    scoped account. The tool reads the whole list instead."""
+    backend = FakeBackend()
+    cases = [a_case(i, assignee="bruno") for i in range(1, 301)]
+    # The only matches are far beyond the newest 25.
+    for index in (140, 260):
+        cases[index]["assigned_to"] = "anna"
+        cases[index]["alerts"] = [{"id": 1, "assets": [{"asset_name": "web-01"}]}]
+    backend.routes[("GET", f"{API}/cases")] = paged_cases(cases)
+    server = make_server(backend, profile="analyst")
+
+    by_assignee = await call(server, "ListCasesTool", {"args": {"assigned_to": "anna"}})
+    by_asset = await call(server, "ListCasesTool", {"args": {"asset_name": "web-01"}})
+
+    for result in (by_assignee, by_asset):
+        assert [c["id"] for c in result["cases"]] == [141, 261]
+        assert result["total_matching"] == 2
+        assert result["has_more"] is False and result["scan_truncated"] is False
+    assert {r.url.path for r in backend.api_calls()} == {f"{API}/cases"}
+
+
+async def test_list_cases_combines_filters_and_shortens_each_case():
     backend = FakeBackend()
     cases = [
         a_case(1, "OPEN"),
         a_case(2, "CLOSED"),
         a_case(3, "OPEN", customer="globex"),
-        a_case(4, "OPEN"),
+        a_case(4, "OPEN", assignee="bruno"),
         a_case(5, "OPEN"),
     ]
-    backend.routes[("GET", f"{API}/case/asset/web-01")] = {"cases": cases, "success": True}
+    backend.routes[("GET", f"{API}/cases")] = paged_cases(cases)
     server = make_server(backend, profile="analyst")
 
     result = await call(
         server,
         "ListCasesTool",
-        {
-            "args": {
-                "asset_name": "web-01",
-                "status": "OPEN",
-                "customer_code": "acme",
-                "page_size": 2,
-            }
-        },
+        {"args": {"status": "OPEN", "assigned_to": "anna", "customer_code": "acme"}},
     )
 
-    assert [c["id"] for c in result["cases"]] == [5, 4]  # newest first
-    assert result["total_matching"] == 3
-    assert result["has_more"] is True
+    assert [c["id"] for c in result["cases"]] == [1, 5]
+    assert result["total_matching"] == 2
     assert len(result["cases"][0]["case_description"]) < 400
-    assert result["cases"][0]["alert_ids"] == [50]
-
-
-async def test_list_cases_by_assignee_uses_the_assignee_route():
-    backend = FakeBackend()
-    backend.routes[("GET", f"{API}/case/assigned-to/anna")] = {
-        "cases": [a_case(1), a_case(2, "CLOSED")],
-        "success": True,
-    }
-    server = make_server(backend, profile="analyst")
-    result = await call(
-        server, "ListCasesTool", {"args": {"assigned_to": "anna", "status": "CLOSED"}}
-    )
-    assert [c["id"] for c in result["cases"]] == [2]
-    assert result["has_more"] is False
+    assert result["cases"][0]["alert_ids"] == [10]
+    assert backend.api_calls()[-1].url.params["customer_codes"] == "acme"
 
 
 async def test_list_cases_by_status_scans_pages_until_the_page_is_full():
@@ -275,8 +276,30 @@ async def test_list_cases_by_status_says_when_the_scan_was_cut_short():
 async def test_get_agent_by_hostname():
     backend = FakeBackend()
     server = make_server(backend, profile="analyst")
-    await call(server, "GetAgentTool", {"args": {"hostname": "web 01/x"}})
-    assert backend.requests[-1].url.raw_path == b"/api/agents/hostname/web%2001%2Fx"
+    await call(server, "GetAgentTool", {"args": {"hostname": "web 01.acme"}})
+    assert backend.requests[-1].url.raw_path == b"/api/agents/hostname/web%2001.acme"
+
+
+@pytest.mark.parametrize(
+    "tool,args",
+    [
+        ("GetAgentTool", {"hostname": ".."}),
+        ("GetAgentTool", {"agent_id": ".."}),
+        ("GetAgentTool", {"agent_id": "001/sca"}),
+        ("GetAgentTool", {"agent_id": "sync/vulnerabilities"}),
+        ("GetAgentTool", {"agent_id": "001%2Fsca"}),
+        ("GetAgentTool", {"hostname": "web-01?x=1"}),
+        ("GetAgentScaTool", {"agent_id": "../healthcheck/wazuh"}),
+        ("GetAiAnalystJobTool", {"job_id": "../../agents/sync/vulnerabilities"}),
+        ("ListAiAnalystJobsByCustomerTool", {"customer_code": ".."}),
+    ],
+)
+async def test_an_identifier_cannot_reach_another_route(tool, args):
+    backend = FakeBackend()
+    server = make_server(backend, profile="analyst")
+    with pytest.raises(ToolError, match="cannot be used as an identifier"):
+        await call(server, tool, {"args": args})
+    assert backend.api_calls() == []
 
 
 @pytest.mark.parametrize("args", [{}, {"agent_id": "001", "hostname": "web-01"}])

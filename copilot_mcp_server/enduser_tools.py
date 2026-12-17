@@ -66,7 +66,7 @@ _DASHBOARD_SECTIONS = (*DEFAULT_DASHBOARD_SECTIONS, "policy", "trends", "rules",
 
 #: The backend sets no upper limit on a page of alerts or cases. The tools do.
 MAX_PAGE_SIZE = 100
-#: Cases read at most when a status filter has to be applied by the tool.
+#: Cases read at most when a filter has to be applied by the tool.
 MAX_CASES_SCANNED = 1000
 _SCAN_PAGE_SIZE = 100
 _TEXT_PREVIEW = 300
@@ -343,6 +343,14 @@ def _alerts_page(data: Any, page: int, page_size: int) -> Any:
     return result
 
 
+def _on_asset(case: Dict[str, Any], asset_name: str) -> bool:
+    return any(
+        asset.get("asset_name") == asset_name
+        for alert in _dicts(case.get("alerts"))
+        for asset in _dicts(alert.get("assets"))
+    )
+
+
 def _matches(case: Dict[str, Any], args: ListCasesArgs) -> bool:
     if args.status and case.get("case_status") != args.status:
         return False
@@ -350,45 +358,30 @@ def _matches(case: Dict[str, Any], args: ListCasesArgs) -> bool:
         return False
     if args.customer_code and case.get("customer_code") != args.customer_code:
         return False
+    if args.asset_name and not _on_asset(case, args.asset_name):
+        return False
     return True
 
 
 async def list_cases(client: "CoPilotClient", args: ListCasesArgs) -> Dict[str, Any]:
     """List cases with combined filters.
 
-    The backend has no combined case filter, so one filter is sent and the
-    others are applied here:
+    The backend filters cases by customer only. Its routes by status, assignee
+    and asset filter a single page for an account scoped to customers, so they
+    are not used. Instead:
 
-    - `asset_name` or `assigned_to`: the backend returns every matching case.
-      The other filters and the paging are applied to that complete list.
-    - `status` alone or with a customer: the case list is read page by page
-      and filtered, up to `MAX_CASES_SCANNED` cases. `scan_truncated` tells
-      when that limit cut the search short.
-    - No filter but the customer: the backend pages the list itself.
+    - With no filter but the customer, the backend pages the list itself.
+    - With a status, assignee or asset filter, the case list is read page by
+      page and filtered here, up to `MAX_CASES_SCANNED` cases. The reading
+      stops as soon as the asked page is full. `scan_truncated` tells when the
+      limit cut the search short, and `total_matching` is given only when the
+      whole list was read.
     """
     codes = [args.customer_code] if args.customer_code else None
     start = (args.page - 1) * args.page_size
     end = start + args.page_size
 
-    if args.asset_name or args.assigned_to:
-        if args.asset_name:
-            data = await client.list_cases_by_asset(args.asset_name)
-        else:
-            data = await client.list_cases_by_assignee(args.assigned_to or "", codes)
-        cases = [c for c in _dicts(data.get("cases") if isinstance(data, dict) else None)]
-        cases = [c for c in cases if _matches(c, args)]
-        cases.sort(
-            key=lambda c: str(c.get("case_creation_time") or ""), reverse=args.order == "desc"
-        )
-        return {
-            "cases": [case_summary(c) for c in cases[start:end]],
-            "total_matching": len(cases),
-            "page": args.page,
-            "page_size": args.page_size,
-            "has_more": len(cases) > end,
-        }
-
-    if args.status:
+    if args.status or args.assigned_to or args.asset_name:
         matching: List[Dict[str, Any]] = []
         scanned = 0
         exhausted = False
@@ -575,9 +568,9 @@ def _register_case_tools(server: "CoPilotMCPServer") -> None:
         "ListCasesTool",
         "List cases, filtered by status, assignee, asset or customer. Returns a short form "
         "of each case; use GetCaseTool for the details of one case. Only the customers the "
-        "account may see are returned. With a status filter the tool reads at most "
-        f"{MAX_CASES_SCANNED} cases: when 'scan_truncated' is true, narrow the search with "
-        "a customer.",
+        "account may see are returned. With a status, assignee or asset filter the tool "
+        f"reads at most {MAX_CASES_SCANNED} cases: when 'scan_truncated' is true, narrow the "
+        "search with a customer.",
     )
     async def list_cases_tool(args: ListCasesArgs) -> str:
         return await server._run_text("ListCasesTool", list_cases(server._get_client(), args))

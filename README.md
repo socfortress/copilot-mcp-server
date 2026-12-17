@@ -95,7 +95,7 @@ Available with no profile, and to `analyst` (read tools only) and `agent`.
 | `ListAlertsTool` | analyst, customer, agent | `GET /api/incidents/db_operations/alerts/filter` | List alerts with combined filters: customer, status, severity, verdict, asset, IOC, tags, source, assignee, escalated, linked to a case, date range. |
 | `GetAlertTool` | analyst, customer, agent | `GET .../alert/{alert_id}` | One alert with all its details. |
 | `GetAlertFilterOptionsTool` | analyst, customer, agent | `GET .../alerts/filter-options` | Values usable as alert filters. |
-| `ListCasesTool` | analyst, customer, agent | `GET .../cases` and the per-filter case routes | List cases by status, assignee, asset or customer. |
+| `ListCasesTool` | analyst, customer, agent | `GET .../cases` | List cases by status, assignee, asset or customer. |
 | `GetCaseTool` | analyst, customer, agent | `GET .../case/{case_id}` | One case with all its details. |
 | `GetCaseTimelineTool` | analyst, customer, agent | `GET .../case/{case_id}/timeline` | Events of a case, newest first. |
 | `ListAgentsTool` | analyst, customer, agent | `GET /api/agents` | List endpoints, with a text search. |

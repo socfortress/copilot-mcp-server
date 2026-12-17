@@ -18,6 +18,7 @@ BASE_URL = "http://copilot.test"
 STAFF_LOGIN = "/api/auth/token"
 PORTAL_LOGIN = "/api/auth/token/customer-portal"
 LOGIN_PATHS = (STAFF_LOGIN, PORTAL_LOGIN)
+REFRESH = "/api/auth/refresh"
 
 
 def make_token(scopes: List[str], sub: str = "tester") -> str:
@@ -41,6 +42,8 @@ class FakeBackend:
         self.routes: Dict[tuple, Any] = {}
         self.unauthorized_once = False
         self.must_change_password = False
+        #: The account's role as the backend knows it now. None: unchanged since login.
+        self.live_scopes: Optional[List[str]] = None
 
     @property
     def token(self) -> str:
@@ -55,13 +58,20 @@ class FakeBackend:
             is_customer = "customer_user" in self.scopes
             if is_customer != (path == PORTAL_LOGIN):
                 return httpx.Response(403, json={"detail": "Wrong login for this account"})
-            body = {"access_token": self.token, "token_type": "bearer"}
-            if is_customer:
-                body["must_change_password"] = self.must_change_password
+            # The backend sends the flag on both logins.
+            body = {
+                "access_token": self.token,
+                "token_type": "bearer",
+                "must_change_password": self.must_change_password,
+            }
             return httpx.Response(200, json=body)
         if self.unauthorized_once:
             self.unauthorized_once = False
             return httpx.Response(401, json={"detail": "Token expired"})
+        if path == REFRESH:
+            # A re-issued token carries the role as it is now.
+            scopes = self.live_scopes if self.live_scopes is not None else self.scopes
+            return httpx.Response(200, json={"access_token": make_token(scopes)})
         key = (request.method, path)
         if key in self.routes:
             body = self.routes[key]
@@ -93,8 +103,8 @@ class FakeBackend:
         return httpx.MockTransport(self.handler)
 
     def api_calls(self) -> List[httpx.Request]:
-        """Requests other than the login and the access check."""
-        return [r for r in self.requests if r.url.path not in LOGIN_PATHS]
+        """Requests other than the logins and the role check."""
+        return [r for r in self.requests if r.url.path not in (*LOGIN_PATHS, REFRESH)]
 
 
 def make_config(**server: Any) -> Config:

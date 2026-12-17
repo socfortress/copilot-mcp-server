@@ -45,10 +45,15 @@ async def test_forwarded_mode_uses_the_token_of_the_request_and_never_logs_in(ba
     await client.list_alerts({})
 
     assert backend.logins == 0
-    assert [r.headers["authorization"] for r in backend.requests] == [
+    assert [r.headers["authorization"] for r in backend.api_calls()] == [
         f"Bearer {tokens[0]}",
         f"Bearer {tokens[1]}",
     ]
+    # Each token's role is checked with the backend, with that same token.
+    assert all(
+        r.headers["authorization"] in (f"Bearer {tokens[0]}", f"Bearer {tokens[1]}")
+        for r in backend.requests
+    )
 
 
 async def test_forwarded_mode_does_not_retry_a_refused_token(backend):
@@ -198,3 +203,53 @@ async def test_startup_check_stops_when_copilot_refuses_the_login():
     config = make_config(profile="customer", customer_access=["*"])
     with pytest.raises(CoPilotAuthenticationError, match="403"):
         await resolve_profile_async(config, client=make_client(config, backend))
+
+
+async def test_a_staff_account_flagged_to_change_its_password_still_works():
+    """CoPilot sends the flag on the staff login too, but enforces it for customers only."""
+    for profile in (None, "analyst"):
+        backend = FakeBackend(scopes=["analyst"])
+        backend.must_change_password = True
+        await make_client(make_config(profile=profile), backend).get_customers()
+        assert backend.api_calls()[-1].url.path == "/api/customers"
+
+
+async def test_an_analyst_made_admin_since_login_is_refused_under_a_profile():
+    """The token still says analyst, but the backend would now answer as to an admin."""
+    backend = FakeBackend(scopes=["analyst"])
+    client = make_client(make_config(profile="analyst"), backend)
+    await client.list_alerts({})
+
+    backend.live_scopes = ["admin"]
+    client._access_ok.clear()  # as after the five minutes
+    with pytest.raises(CoPilotAccessDeniedError, match="admin"):
+        await client.list_alerts({})
+    assert len(backend.api_calls()) == 1
+
+
+async def test_the_role_check_uses_no_extra_call_without_a_profile(backend):
+    await make_client(make_config(), backend).get_customers()
+    assert [r.url.path for r in backend.requests] == ["/api/auth/token", "/api/customers"]
+
+
+async def test_a_401_while_checking_the_account_logs_in_again():
+    backend = FakeBackend(scopes=["customer_user"])
+    client = make_client(make_config(profile="customer", customer_access=["acme"]), backend)
+    await client.list_alerts({})
+
+    # The backend stops accepting the token (it expired earlier than the server assumed).
+    client._access_ok.clear()
+    backend.unauthorized_once = True
+    await client.list_alerts({})
+
+    assert backend.logins == 2
+    assert len(backend.api_calls()) >= 2
+
+
+async def test_a_login_answer_that_is_not_json_is_a_clear_error():
+    def not_copilot(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>It works!</html>")
+
+    client = CoPilotClient(make_config().copilot, transport=httpx.MockTransport(not_copilot))
+    with pytest.raises(CoPilotAuthenticationError, match="COPILOT_URL"):
+        await client.get_customers()

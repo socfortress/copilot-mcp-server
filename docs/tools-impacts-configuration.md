@@ -67,7 +67,7 @@ None of these is available to the `customer` profile: their backend routes admit
 | `ListAlertsTool` | analyst, customer, agent | Lists alerts with combined filters: customer, status, severity, verdict, asset, IOC, tags, source, assignee, escalated, linked to a case, date range. | The backend sets no upper limit on the page size. The tool caps it. |
 | `GetAlertTool` | analyst, customer, agent | Reads one alert with its details. | |
 | `GetAlertFilterOptionsTool` | analyst, customer, agent | Returns the values that can be used as alert filters. | Asset names are left out: large tenants have thousands. |
-| `ListCasesTool` | analyst, customer, agent | Lists cases, filtered by status, assignee, asset or customer. | The backend has no combined case filter. The tool sends one filter and narrows the rest itself (section 3.2). With a status filter it reads at most 1000 cases and says so (`scan_truncated`) when that cut the search short. |
+| `ListCasesTool` | analyst, customer, agent | Lists cases, filtered by status, assignee, asset or customer. | The backend filters cases by customer only. With a status, assignee or asset filter the tool reads the case list page by page and filters it itself (section 3.2), up to 1000 cases, and says so (`scan_truncated`) when that cut the search short. |
 | `GetCaseTool` | analyst, customer, agent | Reads one case. | |
 | `GetCaseTimelineTool` | analyst, customer, agent | Reads the events of a case, newest first. | Paged. The backend allows at most 2000 events per call. |
 | `ListAgentsTool` | analyst, customer, agent | Lists endpoints (agents), with a text search. | |
@@ -127,7 +127,7 @@ user is refused.
 | `enduser_tools.py` (new) | The new tools of sections 2.2 and 2.3. |
 | `client.py` | One method per new endpoint. Sends a `User-Agent`. In `forwarded` mode, uses the token of each request instead of the single cached one. Logs a customer account in on the Customer Portal login (section 3.2). |
 | `__main__.py` | Checks the account before starting, and stops with a one-line error on a wrong setting or a refused account. |
-| Tests | 161 tests. They pin the tools of every profile and setting, call every tool against a fake backend and check the route it reaches. One more test compares those routes with a backend's OpenAPI document (section 3.2). |
+| Tests | They pin the tools of every profile and setting, call every tool against a fake backend and check the route it reaches. One more test compares those routes with a backend's OpenAPI document (section 3.2). |
 | `README.md`, `.env.example` | Document profiles, tools and variables. |
 | `pyproject.toml` | Version 0.2.0. Needs `fastmcp>=2.14` and Python 3.10 or later. |
 
@@ -138,6 +138,10 @@ FastMCP 2.14.7, 3.4.16 and 4.1.8 with Python 3.10, and on 4.2.10 with Python 3.1
 
 What does not change: the 14 existing tools, the default behaviour with no new variable
 set, the release workflow, and the LangChain example (`copilot_integration.py`).
+
+One hardening applies to the original tools too: an identifier that would reach a different
+route (it contains `/`, `?`, `#` or `%`, or is `..`) is refused. A job id or a customer code
+never looks like that, so no valid call changes.
 
 One difference between old and new tools: the 14 existing tools answer with a list holding
 one text block, as before. The new tools answer with the JSON text directly, in compact
@@ -151,7 +155,7 @@ Optional improvements:
 
 | Change | What it would replace |
 |---|---|
-| A combined case filter (`GET /incidents/db_operations/cases/filter`), like the alert one | The narrowing `ListCasesTool` does itself: by asset or assignee it works on the complete list, by status it reads the case list page by page, up to 1000 cases |
+| A combined case filter (`GET /incidents/db_operations/cases/filter`), like the alert one | The filtering `ListCasesTool` does itself, reading the case list page by page, up to 1000 cases. The backend's routes by status, assignee and asset cannot be used: for an account scoped to customers they filter only the newest 25 cases |
 | A per-customer "MCP access" switch, set by a SOC admin and audited | The `COPILOT_CUSTOMER_ACCESS` variable |
 
 Account setup, with no code change:
@@ -267,6 +271,11 @@ Things to know:
   reached only logs a warning, and the same check runs before every call.
 - **The account checks are repeated every five minutes**, so a change to a customer user's
   customers is picked up without a restart.
+- **Under a profile the role is read from the backend, not only from the token.** A token
+  keeps the role of the login, while the backend applies the role as it is now. Without
+  this check an analyst made admin would be served as an admin until the token expired.
+  The server asks the backend to re-issue the token (`GET /api/auth/refresh`) and reads
+  the role from the answer. It costs one extra call per account every five minutes.
 - **Settings that cannot work together stop the server**: `forwarded` without `http`,
   `auto` with `forwarded`, an unknown profile, transport, mode or category.
 
@@ -330,6 +339,8 @@ Verified by running it:
 - `COPILOT_CUSTOMER_ACCESS`: unset refuses every portal user, a list admits only the users
   inside it.
 - An admin account stops the server under every profile.
+- Two users on the same MCP session, each with their own token: each call uses the token
+  of its own request, on FastMCP 2.14, 3.4 and 4.2.
 - `COPILOT_PROFILE=auto` picks `customer` for a portal user and `analyst` for an analyst.
 - The route check of section 3.2 passes against the backend's OpenAPI document.
 
@@ -341,3 +352,6 @@ Not verified:
 - `DispatchNotificationsTool` and the other original write tools: unchanged, not run again.
 - The MCP Gateway (section 3.3) and both Talon versions (section 3.4).
 - A responder account, an account with 2FA, and a portal user marked read-only.
+- `ListCasesTool` on more than a few cases: the paging was tested against a fake backend
+  only. The test backend had six cases.
+- An account whose role changes while it is in use: tested against a fake backend only.
